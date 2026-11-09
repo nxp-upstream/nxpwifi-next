@@ -83,6 +83,7 @@
 /*
  * ADMA channel/queue register blocks.
  */
+#define ADMA_CHAN0_Q0			0x10000	/* TX data */
 #define ADMA_CHAN1_Q1			0x10880	/* event */
 #define ADMA_CHAN2_Q0			0x11000	/* command */
 #define ADMA_CHAN2_Q1			0x11080	/* command response */
@@ -92,6 +93,7 @@
 #define ADMA_SRC_HIGH			0x0008
 #define ADMA_DST_LOW			0x000C
 #define ADMA_DST_HIGH			0x0010
+#define ADMA_SRC_RW_PTR			0x0014
 #define ADMA_DST_RW_PTR			0x0018
 #define ADMA_INT_MAPPING		0x001C
 #define ADMA_SRC_INT_STATUS_MASK	0x0024
@@ -120,6 +122,8 @@
 #define ADMA_RW_PTR_WRAP_MASK		0x00001FFF
 
 /* Ring pointer registers */
+#define IW693_TXBD_RDPTR		(ADMA_CHAN0_Q0 + ADMA_SRC_RW_PTR)
+#define IW693_TXBD_WRPTR		(ADMA_CHAN0_Q0 + ADMA_SRC_RW_PTR)
 #define IW693_EVTBD_RDPTR		(ADMA_CHAN1_Q1 + ADMA_DST_RW_PTR)
 #define IW693_EVTBD_WRPTR		(ADMA_CHAN1_Q1 + ADMA_DST_RW_PTR)
 
@@ -140,8 +144,13 @@ struct nxpwifi_pcie_buf_desc {
 	__le64	paddr;		/* DMA address of the buffer */
 } __packed;
 
+#define NXPWIFI_ADMA_BD_FLAG_SOP	BIT(0)
+#define NXPWIFI_ADMA_BD_FLAG_EOP	BIT(1)
 #define NXPWIFI_ADMA_BD_FLAG_INT_EN	BIT(2)
+#define NXPWIFI_ADMA_BD_FLAG_SRC_HOST	BIT(3)
 #define NXPWIFI_ADMA_BD_FLAG_DST_HOST	BIT(4)
+
+#define NXPWIFI_ADMA_INVALID_IDX	0xffffffff
 
 struct pcie_card {
 	struct pci_dev		*dev;
@@ -153,6 +162,19 @@ struct pcie_card {
 
 	/* BAR2: control registers */
 	void __iomem		*pci_mmap1;
+
+	/* TX data ring */
+	struct nxpwifi_pcie_buf_desc	*txbd_ring_vbase;
+	dma_addr_t			 txbd_ring_pbase;
+	struct sk_buff			*tx_buf_list[NXPWIFI_PCIE_TXBD_NUM];
+	u32				 txbd_wrptr;
+	u32				 txbd_rdptr;
+	/* Descriptors queued to the firmware and not yet reclaimed */
+	u32				 txbd_pending;
+	/* TX ring slot that last had INT_EN set */
+	u32				 last_write_index_with_irq;
+	/* There is no TX-done interrupt: poll for completion */
+	struct timer_list		 tx_poll_timer;
 
 	/* Event ring */
 	struct nxpwifi_pcie_buf_desc	*evtbd_ring_vbase;

@@ -174,7 +174,14 @@ static void nxpwifi_init_adapter(struct nxpwifi_adapter *adapter)
 	skb_put(adapter->sleep_cfm, sizeof(struct nxpwifi_opt_sleep_confirm));
 
 	adapter->cmd_sent = false;
-	adapter->data_sent = true;
+
+	/*
+	 * SDIO starts with data_sent set and clears it from its interrupt
+	 * handler once a write port is free. A ring based bus starts with an
+	 * empty TX ring, so data_sent must start clear or the first data frame
+	 * is never handed to the bus driver.
+	 */
+	adapter->data_sent = adapter->iface_type == NXPWIFI_SDIO;
 
 	adapter->intf_hdr_len = INTF_HEADER_LEN;
 

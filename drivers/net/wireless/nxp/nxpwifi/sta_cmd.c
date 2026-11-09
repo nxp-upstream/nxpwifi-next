@@ -2111,9 +2111,10 @@ nxpwifi_ret_sta_reconfigure_rx_buff(struct nxpwifi_private *priv,
 	if (0xffff != (u16)le16_to_cpu(resp->params.tx_buf.buff_size)) {
 		adapter->tx_buf_size =
 			(u16)le16_to_cpu(resp->params.tx_buf.buff_size);
-		adapter->tx_buf_size =
-			(adapter->tx_buf_size / NXPWIFI_SDIO_BLOCK_SIZE) *
-			NXPWIFI_SDIO_BLOCK_SIZE;
+		if (adapter->iface_type == NXPWIFI_SDIO)
+			adapter->tx_buf_size =
+				round_down(adapter->tx_buf_size,
+					   NXPWIFI_SDIO_BLOCK_SIZE);
 		adapter->curr_tx_buf_size = adapter->tx_buf_size;
 		nxpwifi_dbg(adapter, CMD, "cmd: curr_tx_buf_size=%d\n",
 			    adapter->curr_tx_buf_size);

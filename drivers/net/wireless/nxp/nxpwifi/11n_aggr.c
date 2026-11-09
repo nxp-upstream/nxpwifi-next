@@ -151,8 +151,8 @@ nxpwifi_11n_aggregate_pkt(struct nxpwifi_private *priv,
 
 	do {
 		/* Check if AMSDU can accommodate this MSDU */
-		if ((skb_aggr->len + skb_src->len + LLC_SNAP_LEN) >
-		    adapter->tx_buf_size)
+		if ((headroom + sizeof(struct txpd) + skb_aggr->len +
+		     skb_src->len + LLC_SNAP_LEN) > adapter->tx_buf_size)
 			break;
 
 		skb_src = skb_dequeue(&pra_list->skb_head);
