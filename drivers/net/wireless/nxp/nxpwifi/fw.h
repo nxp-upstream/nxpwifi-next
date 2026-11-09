@@ -220,6 +220,8 @@ enum NXPWIFI_802_11_PRIVACY_FILTER {
 #define TLV_TYPE_SAE_PWE_MODE       (PROPRIETARY_TLV_BASE_ID + 339)
 #define TLV_TYPE_6E_INBAND_FRAMES   (PROPRIETARY_TLV_BASE_ID + 345)
 #define TLV_TYPE_SECURE_BOOT_UUID   (PROPRIETARY_TLV_BASE_ID + 348)
+#define TLV_TYPE_MCLIENT_FW_CAPS    (PROPRIETARY_TLV_BASE_ID + 352)
+#define TLV_TYPE_FW_VER_COMPONENTS  (PROPRIETARY_TLV_BASE_ID + 364)
 
 #define NXPWIFI_TX_DATA_BUF_SIZE_2K 2048
 
@@ -409,6 +411,7 @@ enum NXPWIFI_802_11_PRIVACY_FILTER {
 #define HOST_CMD_11AX_CFG                          0x0266
 #define HOST_CMD_11AX_CMD                          0x026d
 #define HOST_CMD_TWT_CFG                           0x0270
+#define HOST_CMD_PCIE_ADMA_INIT                    0x0284
 
 #define PROTOCOL_NO_SECURITY        0x01
 #define PROTOCOL_STATIC_WEP         0x02
@@ -1135,6 +1138,7 @@ enum API_VER_ID {
 	UAP_FW_API_VER_ID = 3,
 	CHANRPT_API_VER_ID = 4,
 	FW_HOTFIX_VER_ID = 5,
+	FW_PL_VER_ID = 6,
 };
 
 struct hw_spec_api_rev {
@@ -2304,6 +2308,18 @@ struct host_cmd_ds_chan_region_cfg {
 	__le16 action;
 } __packed;
 
+/*
+ * PCIe ADMA init: gives the firmware the ADMA ring sizes and the host
+ * interrupt mode (0 = legacy INTx, 1 = MSI, 2 = MSI-X).
+ */
+struct host_cmd_ds_pcie_adma_init {
+	__le16 tx_ring_size;
+	__le16 rx_ring_size;
+	__le16 evt_ring_size;
+	u8 int_mode;
+	u8 reserved;
+} __packed;
+
 struct host_cmd_ds_pkt_aggr_ctrl {
 	__le16 action;
 	__le16 enable;
@@ -2579,6 +2595,7 @@ struct host_cmd_ds_command {
 		struct host_cmd_ds_wakeup_reason hs_wakeup_reason;
 		struct host_cmd_ds_gtk_rekey_params rekey;
 		struct host_cmd_ds_chan_region_cfg reg_cfg;
+		struct host_cmd_ds_pcie_adma_init pcie_adma_init;
 		struct host_cmd_ds_pkt_aggr_ctrl pkt_aggr_ctrl;
 		struct host_cmd_ds_sta_configure sta_cfg;
 		struct host_cmd_ds_add_station sta_info;

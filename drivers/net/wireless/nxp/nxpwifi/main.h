@@ -778,6 +778,11 @@ struct nxpwifi_if_ops {
 	void (*deaggr_pkt)(struct nxpwifi_adapter *adapter,
 			   struct sk_buff *skb);
 	void (*up_dev)(struct nxpwifi_adapter *adapter);
+	/* Optional: called once the firmware has processed PCIE_ADMA_INIT */
+	void (*init_fw)(struct nxpwifi_adapter *adapter);
+	/* Optional: fill PCIE_ADMA_INIT; set by PCIe bus drivers only */
+	void (*pcie_adma_init_params)(struct nxpwifi_adapter *adapter,
+				      struct host_cmd_ds_pcie_adma_init *p);
 };
 
 #define NXPWIFI_DEFAULT_REGION_CODE     NXPWIFI_REGION_FCC

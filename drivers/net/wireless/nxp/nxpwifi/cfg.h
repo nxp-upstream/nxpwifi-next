@@ -618,7 +618,11 @@ struct nxpwifi_ds_ant_cfg {
 };
 
 #define NXPWIFI_NUM_OF_CMD_BUFFER	50
-#define NXPWIFI_SIZE_OF_CMD_BUFFER	2048
+/*
+ * Must hold the largest firmware command response. HOST_CMD_CHAN_REGION_CFG
+ * returns a full regulatory table, which is about 2.6 KB on IW693.
+ */
+#define NXPWIFI_SIZE_OF_CMD_BUFFER	(3 * 1024)
 
 enum {
 	NXPWIFI_IE_TYPE_GEN_IE = 0,

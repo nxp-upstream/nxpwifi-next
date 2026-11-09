@@ -137,6 +137,12 @@ nxpwifi_ret_sta_get_hw_spec(struct nxpwifi_private *priv,
 						    "Firmware hotfix version %d\n",
 						    api_rev->major_ver);
 					break;
+				case FW_PL_VER_ID:
+					nxpwifi_dbg(adapter, INFO,
+						    "Firmware patch level %d\n",
+						    (api_rev->minor_ver << 8) |
+						    api_rev->major_ver);
+					break;
 				default:
 					nxpwifi_dbg(adapter, FATAL,
 						    "Unknown api_id: %d\n",
@@ -181,6 +187,13 @@ nxpwifi_ret_sta_get_hw_spec(struct nxpwifi_private *priv,
 				nxpwifi_dbg(adapter, INFO,
 					    "uuid: %#llx%#llx\n",
 					    adapter->uuid_lo, adapter->uuid_hi);
+				break;
+			case TLV_TYPE_MCLIENT_FW_CAPS:
+			case TLV_TYPE_FW_VER_COMPONENTS:
+				/*
+				 * Multi-client scheduling caps and version
+				 * strings: informational, not used.
+				 */
 				break;
 			default:
 				nxpwifi_dbg(adapter, FATAL,
@@ -1701,6 +1714,34 @@ nxpwifi_cmd_sta_func_init(struct nxpwifi_private *priv,
 		priv->adapter->hw_status = NXPWIFI_HW_STATUS_READY;
 	cmd->command = cpu_to_le16(cmd_no);
 	cmd->size = cpu_to_le16(S_DS_GEN);
+
+	return 0;
+}
+
+static int
+nxpwifi_cmd_sta_pcie_adma_init(struct nxpwifi_private *priv,
+			       struct host_cmd_ds_command *cmd,
+			       u16 cmd_no, void *data_buf,
+			       u16 cmd_action, u32 cmd_type)
+{
+	struct host_cmd_ds_pcie_adma_init *adma = &cmd->params.pcie_adma_init;
+
+	cmd->command = cpu_to_le16(cmd_no);
+	cmd->size = cpu_to_le16(sizeof(*adma) + S_DS_GEN);
+	memcpy(adma, data_buf, sizeof(*adma));
+
+	return 0;
+}
+
+static int
+nxpwifi_ret_sta_pcie_adma_init(struct nxpwifi_private *priv,
+			       struct host_cmd_ds_command *resp,
+			       u16 cmdresp_no, void *data_buf)
+{
+	struct nxpwifi_adapter *adapter = priv->adapter;
+
+	if (adapter->if_ops.init_fw)
+		adapter->if_ops.init_fw(adapter);
 
 	return 0;
 }
@@ -3357,6 +3398,9 @@ static const struct nxpwifi_cmd_entry cmd_table_sta[] = {
 	{.cmd_no = HOST_CMD_FUNC_INIT,
 	.prepare_cmd = nxpwifi_cmd_sta_func_init,
 	.cmd_resp = NULL},
+	{.cmd_no = HOST_CMD_PCIE_ADMA_INIT,
+	.prepare_cmd = nxpwifi_cmd_sta_pcie_adma_init,
+	.cmd_resp = nxpwifi_ret_sta_pcie_adma_init},
 	{.cmd_no = HOST_CMD_FUNC_SHUTDOWN,
 	.prepare_cmd = nxpwifi_cmd_sta_func_shutdown,
 	.cmd_resp = NULL},
@@ -3520,6 +3564,17 @@ int nxpwifi_sta_init_cmd(struct nxpwifi_private *priv, u8 first_sta, bool init)
 	u8 sdio_sp_rx_aggr_enable;
 
 	if (first_sta) {
+		if (adapter->if_ops.pcie_adma_init_params) {
+			struct host_cmd_ds_pcie_adma_init adma;
+
+			adapter->if_ops.pcie_adma_init_params(adapter, &adma);
+			ret = nxpwifi_send_cmd(priv, HOST_CMD_PCIE_ADMA_INIT,
+					       HOST_ACT_GEN_SET, 0, &adma,
+					       true);
+			if (ret)
+				return ret;
+		}
+
 		ret = nxpwifi_send_cmd(priv, HOST_CMD_FUNC_INIT,
 				       HOST_ACT_GEN_SET, 0, NULL, true);
 		if (ret)

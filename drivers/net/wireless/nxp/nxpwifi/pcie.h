@@ -57,6 +57,7 @@
 
 /* Doorbell bit in CPU_INT_EVENT / CPU_INT_STATUS */
 #define IW693_CPU_INTR_DOOR_BELL	BIT(1)
+#define IW693_CPU_INTR_SLEEP_CFM_DONE	BIT(2)
 
 /* Largest firmware block the bootrom may request */
 #define IW693_WLAN_UPLD_SIZE		(3 * 1024)
@@ -79,6 +80,34 @@
 					 IW693_HOST_INTR_EVENT_RDY | \
 					 IW693_HOST_INTR_CMD_DONE)
 
+/*
+ * ADMA channel/queue register blocks.
+ */
+#define ADMA_CHAN2_Q0			0x11000	/* command */
+#define ADMA_CHAN2_Q1			0x11080	/* command response */
+
+/* Per-queue register offsets */
+#define ADMA_SRC_LOW			0x0004
+#define ADMA_SRC_HIGH			0x0008
+#define ADMA_DST_LOW			0x000C
+#define ADMA_DST_HIGH			0x0010
+#define ADMA_INT_MAPPING		0x001C
+#define ADMA_SRC_INT_STATUS_MASK	0x0024
+#define ADMA_SRC_INT_MASK		0x0028
+#define ADMA_DEF_INT_MASK		BIT(0)
+
+/* Transfer direction of a channel */
+#define ADMA_HOST_TO_DEVICE		0
+#define ADMA_DEVICE_TO_HOST		1
+
+/*
+ * Ring sizes. They must match the sizes passed to the firmware in
+ * HOST_CMD_PCIE_ADMA_INIT.
+ */
+#define NXPWIFI_PCIE_TXBD_NUM		128
+#define NXPWIFI_PCIE_RXBD_NUM		128
+#define NXPWIFI_PCIE_EVTBD_NUM		8
+
 struct pcie_card {
 	struct pci_dev		*dev;
 	struct nxpwifi_adapter	*adapter;
@@ -89,6 +118,16 @@ struct pcie_card {
 
 	/* BAR2: control registers */
 	void __iomem		*pci_mmap1;
+
+	/* Command response buffer */
+	struct sk_buff		*cmd_resp_buf;
+	dma_addr_t		 cmd_resp_buf_pa;
+	/*
+	 * Commands and VDLL blocks are copied to this coherent buffer
+	 * before the firmware is told to fetch them.
+	 */
+	void			*cmd_bounce_vbase;
+	dma_addr_t		 cmd_bounce_pa;
 };
 
 #endif /* _NXPWIFI_PCIE_H */

@@ -212,9 +212,80 @@ done:
 	return ret;
 }
 
+enum nxpwifi_adma_type {
+	NXPWIFI_ADMA_CMD,
+	NXPWIFI_ADMA_CMDRESP,
+};
+
+/*
+ * Program one ADMA channel.
+ *
+ * The data, RX and event channels use dual-descriptor BD rings; the command
+ * and command-response channels are "direct" (a single buffer). The ring
+ * base is written on every call. The interrupt routing and masks are
+ * one-time settings, written only when @init is set, so that re-arming the
+ * command-response buffer for each command leaves them alone. The
+ * DMA_CFG/DMA_CFG2 registers are owned by the firmware, which sets them up
+ * when it processes HOST_CMD_PCIE_ADMA_INIT.
+ */
+static void nxpwifi_pcie_init_adma(struct nxpwifi_adapter *adapter,
+				   enum nxpwifi_adma_type type,
+				   dma_addr_t pbase, bool init)
+{
+	struct pcie_card *card = adapter->card;
+	u32 q_addr;
+	u8 direction;
+
+	switch (type) {
+	case NXPWIFI_ADMA_CMD:
+		q_addr = ADMA_CHAN2_Q0;
+		direction = ADMA_HOST_TO_DEVICE;
+		break;
+	case NXPWIFI_ADMA_CMDRESP:
+		q_addr = ADMA_CHAN2_Q1;
+		direction = ADMA_DEVICE_TO_HOST;
+		break;
+	default:
+		return;
+	}
+
+	if (init)
+		nxpwifi_pcie_write_reg(card, q_addr + ADMA_INT_MAPPING, 0);
+
+	if (direction == ADMA_HOST_TO_DEVICE) {
+		nxpwifi_pcie_write_reg(card, q_addr + ADMA_SRC_LOW,
+				       lower_32_bits(pbase));
+		nxpwifi_pcie_write_reg(card, q_addr + ADMA_SRC_HIGH,
+				       upper_32_bits(pbase));
+		if (init) {
+			nxpwifi_pcie_write_reg(card, q_addr +
+					       ADMA_SRC_INT_STATUS_MASK,
+					       ADMA_DEF_INT_MASK);
+			nxpwifi_pcie_write_reg(card,
+					       q_addr + ADMA_SRC_INT_MASK,
+					       ADMA_DEF_INT_MASK);
+		}
+	} else {
+		nxpwifi_pcie_write_reg(card, q_addr + ADMA_DST_LOW,
+				       lower_32_bits(pbase));
+		nxpwifi_pcie_write_reg(card, q_addr + ADMA_DST_HIGH,
+				       upper_32_bits(pbase));
+	}
+}
+
+static void nxpwifi_pcie_init_adma_rings(struct nxpwifi_adapter *adapter)
+{
+	struct pcie_card *card = adapter->card;
+
+	nxpwifi_pcie_init_adma(adapter, NXPWIFI_ADMA_CMD, 0, true);
+	nxpwifi_pcie_init_adma(adapter, NXPWIFI_ADMA_CMDRESP,
+			       card->cmd_resp_buf_pa, true);
+}
+
 static int nxpwifi_pcie_init(struct nxpwifi_adapter *adapter)
 {
 	struct pcie_card *card = adapter->card;
+	int ret;
 
 	adapter->dev = &card->dev->dev;
 	adapter->second_mac = card->second_mac;
@@ -222,18 +293,64 @@ static int nxpwifi_pcie_init(struct nxpwifi_adapter *adapter)
 	strscpy(adapter->fw_name, IW693_PCIE_WLAN_FW_NAME,
 		sizeof(adapter->fw_name));
 
+	card->cmd_resp_buf = dev_alloc_skb(NXPWIFI_SIZE_OF_CMD_BUFFER);
+	if (!card->cmd_resp_buf)
+		return -ENOMEM;
+
+	card->cmd_resp_buf_pa = dma_map_single(&card->dev->dev,
+					       card->cmd_resp_buf->data,
+					       NXPWIFI_SIZE_OF_CMD_BUFFER,
+					       DMA_FROM_DEVICE);
+	if (dma_mapping_error(&card->dev->dev, card->cmd_resp_buf_pa)) {
+		ret = -EIO;
+		goto err_cmdrsp_map;
+	}
+
+	card->cmd_bounce_vbase = dma_alloc_coherent(&card->dev->dev,
+						    NXPWIFI_SIZE_OF_CMD_BUFFER,
+						    &card->cmd_bounce_pa,
+						    GFP_KERNEL);
+	if (!card->cmd_bounce_vbase) {
+		ret = -ENOMEM;
+		goto err_bounce;
+	}
+
 	return 0;
+
+err_bounce:
+	dma_unmap_single(&card->dev->dev, card->cmd_resp_buf_pa,
+			 NXPWIFI_SIZE_OF_CMD_BUFFER, DMA_FROM_DEVICE);
+err_cmdrsp_map:
+	dev_kfree_skb_any(card->cmd_resp_buf);
+	card->cmd_resp_buf = NULL;
+	return ret;
 }
 
 static void nxpwifi_pcie_cleanup(struct nxpwifi_adapter *adapter)
 {
+	struct pcie_card *card = adapter->card;
+
 	nxpwifi_pcie_disable_host_int(adapter);
+
+	if (card->cmd_bounce_vbase) {
+		dma_free_coherent(&card->dev->dev, NXPWIFI_SIZE_OF_CMD_BUFFER,
+				  card->cmd_bounce_vbase, card->cmd_bounce_pa);
+		card->cmd_bounce_vbase = NULL;
+	}
+
+	if (card->cmd_resp_buf) {
+		dma_unmap_single(&card->dev->dev, card->cmd_resp_buf_pa,
+				 NXPWIFI_SIZE_OF_CMD_BUFFER, DMA_FROM_DEVICE);
+		dev_kfree_skb_any(card->cmd_resp_buf);
+		card->cmd_resp_buf = NULL;
+	}
 }
 
 static int nxpwifi_pcie_register_dev(struct nxpwifi_adapter *adapter)
 {
 	struct pcie_card *card = adapter->card;
 
+	adapter->tx_buf_size = NXPWIFI_TX_DATA_BUF_SIZE_4K;
 	/* Signal driver ready to firmware */
 	nxpwifi_pcie_write_reg(card, IW693_DRV_READY_REG,
 			       IW693_DRV_READY_SIGNATURE);
@@ -246,6 +363,69 @@ static void nxpwifi_pcie_unregister_dev(struct nxpwifi_adapter *adapter)
 	struct pcie_card *card = adapter->card;
 
 	nxpwifi_pcie_write_reg(card, IW693_DRV_READY_REG, 0);
+}
+
+/*
+ * Deliver a command response that the firmware DMA-wrote into
+ * cmd_resp_buf. The buffer starts with the 4-byte interface header
+ * [u16 len][u16 type]; the core wants the payload behind it.
+ */
+static int nxpwifi_pcie_process_cmd_resp(struct nxpwifi_adapter *adapter)
+{
+	struct pcie_card *card = adapter->card;
+	struct sk_buff *skb;
+	u16 resp_len, pkt_len;
+
+	dma_sync_single_for_cpu(&card->dev->dev, card->cmd_resp_buf_pa,
+				NXPWIFI_SIZE_OF_CMD_BUFFER, DMA_FROM_DEVICE);
+
+	resp_len = get_unaligned_le16(card->cmd_resp_buf->data);
+	if (resp_len < INTF_HEADER_LEN ||
+	    resp_len > NXPWIFI_SIZE_OF_CMD_BUFFER) {
+		nxpwifi_dbg(adapter, ERROR, "CMD resp: bad len %u\n", resp_len);
+		return -EINVAL;
+	}
+	pkt_len = resp_len - INTF_HEADER_LEN;
+
+	if (!adapter->curr_cmd) {
+		if (adapter->ps_state == PS_STATE_SLEEP_CFM) {
+			/*
+			 * The core rewrites the response in place; work on a
+			 * copy so the CPU never dirties the DMA buffer.
+			 */
+			memcpy(adapter->upld_buf,
+			       card->cmd_resp_buf->data + INTF_HEADER_LEN,
+			       min_t(u16, pkt_len, NXPWIFI_UPLD_SIZE));
+			nxpwifi_process_sleep_confirm_resp(adapter,
+							   adapter->upld_buf,
+							   pkt_len);
+			nxpwifi_pcie_write_reg(card, IW693_CPU_INT_EVENT,
+					       IW693_CPU_INTR_SLEEP_CFM_DONE);
+		}
+
+		/* Give the buffer back to the device */
+		dma_sync_single_for_device(&card->dev->dev,
+					   card->cmd_resp_buf_pa,
+					   NXPWIFI_SIZE_OF_CMD_BUFFER,
+					   DMA_FROM_DEVICE);
+		return 0;
+	}
+
+	skb = dev_alloc_skb(pkt_len);
+	if (!skb)
+		return -ENOMEM;
+	skb_put_data(skb, card->cmd_resp_buf->data + INTF_HEADER_LEN, pkt_len);
+
+	adapter->curr_cmd->resp_skb = skb;
+	adapter->cmd_resp_received = true;
+
+	/* Give the buffer back to the device for the next response */
+	dma_sync_single_for_device(&card->dev->dev, card->cmd_resp_buf_pa,
+				   NXPWIFI_SIZE_OF_CMD_BUFFER, DMA_FROM_DEVICE);
+	nxpwifi_pcie_init_adma(adapter, NXPWIFI_ADMA_CMDRESP,
+			       card->cmd_resp_buf_pa, false);
+
+	return 0;
 }
 
 static int nxpwifi_pcie_process_int_status(struct nxpwifi_adapter *adapter,
@@ -276,6 +456,9 @@ static int nxpwifi_pcie_process_int_status(struct nxpwifi_adapter *adapter,
 		 * is not handled here.
 		 */
 
+		if (status & IW693_HOST_INTR_CMD_DONE)
+			nxpwifi_pcie_process_cmd_resp(adapter);
+
 		if (++loops > 64) {
 			nxpwifi_dbg(adapter, ERROR,
 				    "too many interrupt passes, status=0x%08x\n",
@@ -303,6 +486,10 @@ static irqreturn_t nxpwifi_pcie_interrupt(int irq, void *context)
 	if (!status || status == 0xffffffff)
 		return IRQ_NONE;
 
+	/* Any interrupt from a sleeping device means it is awake again */
+	if (!adapter->pps_uapsd_mode && adapter->ps_state == PS_STATE_SLEEP)
+		adapter->ps_state = PS_STATE_AWAKE;
+
 	/*
 	 * The condition is cleared by the write-to-clear in
 	 * process_int_status(), so nothing is masked here.
@@ -316,10 +503,45 @@ static irqreturn_t nxpwifi_pcie_interrupt(int irq, void *context)
 	return IRQ_HANDLED;
 }
 
+/*
+ * Send a command or a VDLL block. Both use the bootrom-style handshake
+ * (buffer address in scratch0/1, length in scratch2, doorbell) with the
+ * command copied into a coherent bounce buffer. The response comes back
+ * through the command-response channel.
+ */
+static int nxpwifi_pcie_send_cmd(struct nxpwifi_adapter *adapter, u8 type,
+				 struct sk_buff *skb)
+{
+	struct pcie_card *card = adapter->card;
+
+	if (skb->len > NXPWIFI_SIZE_OF_CMD_BUFFER)
+		return -EINVAL;
+
+	put_unaligned_le16(skb->len, skb->data);
+	put_unaligned_le16(type, skb->data + 2);
+	memcpy(card->cmd_bounce_vbase, skb->data, skb->len);
+
+	nxpwifi_pcie_init_adma(adapter, NXPWIFI_ADMA_CMDRESP,
+			       card->cmd_resp_buf_pa, false);
+
+	nxpwifi_pcie_write_reg(card, IW693_SCRATCH_0_REG,
+			       lower_32_bits(card->cmd_bounce_pa));
+	nxpwifi_pcie_write_reg(card, IW693_SCRATCH_1_REG,
+			       upper_32_bits(card->cmd_bounce_pa));
+	nxpwifi_pcie_write_reg(card, IW693_SCRATCH_2_REG, skb->len);
+	nxpwifi_pcie_write_reg(card, IW693_CPU_INT_EVENT,
+			       IW693_CPU_INTR_DOOR_BELL);
+
+	return 0;
+}
+
 static int nxpwifi_pcie_host_to_card(struct nxpwifi_adapter *adapter,
 				     u8 type, struct sk_buff *skb,
 				     struct nxpwifi_tx_param *tx_param)
 {
+	if (type == NXPWIFI_TYPE_CMD)
+		return nxpwifi_pcie_send_cmd(adapter, type, skb);
+
 	return -EOPNOTSUPP;
 }
 
@@ -394,6 +616,26 @@ static void nxpwifi_pcie_up_dev(struct nxpwifi_adapter *adapter)
 	nxpwifi_pcie_enable_host_int(adapter);
 }
 
+/*
+ * Fill the HOST_CMD_PCIE_ADMA_INIT parameters. The core calls this just
+ * before it sends the command. The ADMA channels are programmed here
+ * because the firmware latches the ring configuration while it processes
+ * the command: programming them after the response is too late and the
+ * firmware never delivers any event.
+ */
+static void
+nxpwifi_pcie_adma_init_params(struct nxpwifi_adapter *adapter,
+			      struct host_cmd_ds_pcie_adma_init *p)
+{
+	p->tx_ring_size = cpu_to_le16(NXPWIFI_PCIE_TXBD_NUM);
+	p->rx_ring_size = cpu_to_le16(NXPWIFI_PCIE_RXBD_NUM);
+	p->evt_ring_size = cpu_to_le16(NXPWIFI_PCIE_EVTBD_NUM);
+	p->int_mode = 1;	/* MSI */
+	p->reserved = 0;
+
+	nxpwifi_pcie_init_adma_rings(adapter);
+}
+
 static struct nxpwifi_if_ops pcie_ops = {
 	.init_if		= nxpwifi_pcie_init,
 	.cleanup_if		= nxpwifi_pcie_cleanup,
@@ -413,6 +655,7 @@ static struct nxpwifi_if_ops pcie_ops = {
 	.card_reset		= nxpwifi_pcie_card_reset,
 	.reg_dump		= nxpwifi_pcie_reg_dump,
 	.up_dev			= nxpwifi_pcie_up_dev,
+	.pcie_adma_init_params	= nxpwifi_pcie_adma_init_params,
 };
 
 static int nxpwifi_pcie_probe(struct pci_dev *pdev,
