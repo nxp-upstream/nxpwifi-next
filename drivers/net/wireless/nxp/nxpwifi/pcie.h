@@ -83,6 +83,7 @@
 /*
  * ADMA channel/queue register blocks.
  */
+#define ADMA_CHAN1_Q1			0x10880	/* event */
 #define ADMA_CHAN2_Q0			0x11000	/* command */
 #define ADMA_CHAN2_Q1			0x11080	/* command response */
 
@@ -91,14 +92,36 @@
 #define ADMA_SRC_HIGH			0x0008
 #define ADMA_DST_LOW			0x000C
 #define ADMA_DST_HIGH			0x0010
+#define ADMA_DST_RW_PTR			0x0018
 #define ADMA_INT_MAPPING		0x001C
 #define ADMA_SRC_INT_STATUS_MASK	0x0024
 #define ADMA_SRC_INT_MASK		0x0028
+#define ADMA_DST_INT_STATUS_MASK	0x0030
+#define ADMA_DST_INT_MASK		0x0034
+#define ADMA_DST_INT_STATUS		0x0038
+
+/* ADMA INT_MAPPING values */
+#define ADMA_DEST_INT_TO_DEVICE		BIT(0)
+#define ADMA_DEST_INT_TO_HOST		BIT(1)
 #define ADMA_DEF_INT_MASK		BIT(0)
 
 /* Transfer direction of a channel */
 #define ADMA_HOST_TO_DEVICE		0
 #define ADMA_DEVICE_TO_HOST		1
+
+/*
+ * ADMA read/write pointer encoding. A ring queue has one shared pointer
+ * register. For the TX ring the firmware publishes its read pointer in
+ * bits [27:16]; for the RX and event rings the firmware publishes its
+ * produce pointer there and the host writes its own pointer in the low
+ * bits.
+ */
+#define ADMA_Q_RD_PTR_SHIFT		16
+#define ADMA_RW_PTR_WRAP_MASK		0x00001FFF
+
+/* Ring pointer registers */
+#define IW693_EVTBD_RDPTR		(ADMA_CHAN1_Q1 + ADMA_DST_RW_PTR)
+#define IW693_EVTBD_WRPTR		(ADMA_CHAN1_Q1 + ADMA_DST_RW_PTR)
 
 /*
  * Ring sizes. They must match the sizes passed to the firmware in
@@ -107,6 +130,18 @@
 #define NXPWIFI_PCIE_TXBD_NUM		128
 #define NXPWIFI_PCIE_RXBD_NUM		128
 #define NXPWIFI_PCIE_EVTBD_NUM		8
+
+/* ADMA dual-descriptor buffer descriptor */
+struct nxpwifi_pcie_buf_desc {
+	__le16	len;		/* buffer length */
+	__le16	flags;		/* NXPWIFI_ADMA_BD_FLAG_* */
+	__le16	pkt_size;	/* packet size */
+	__le16	reserved;
+	__le64	paddr;		/* DMA address of the buffer */
+} __packed;
+
+#define NXPWIFI_ADMA_BD_FLAG_INT_EN	BIT(2)
+#define NXPWIFI_ADMA_BD_FLAG_DST_HOST	BIT(4)
 
 struct pcie_card {
 	struct pci_dev		*dev;
@@ -118,6 +153,15 @@ struct pcie_card {
 
 	/* BAR2: control registers */
 	void __iomem		*pci_mmap1;
+
+	/* Event ring */
+	struct nxpwifi_pcie_buf_desc	*evtbd_ring_vbase;
+	dma_addr_t			 evtbd_ring_pbase;
+	struct sk_buff			*evt_buf_list[NXPWIFI_PCIE_EVTBD_NUM];
+	u32				 evtbd_wrptr;
+	u32				 evtbd_rdptr;
+	/* A VDLL block is in flight; cleared by the CMD_DNLD interrupt */
+	bool				 vdll_pending;
 
 	/* Command response buffer */
 	struct sk_buff		*cmd_resp_buf;
