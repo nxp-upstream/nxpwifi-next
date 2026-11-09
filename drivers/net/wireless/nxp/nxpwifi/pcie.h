@@ -84,6 +84,7 @@
  * ADMA channel/queue register blocks.
  */
 #define ADMA_CHAN0_Q0			0x10000	/* TX data */
+#define ADMA_CHAN1_Q0			0x10800	/* RX data */
 #define ADMA_CHAN1_Q1			0x10880	/* event */
 #define ADMA_CHAN2_Q0			0x11000	/* command */
 #define ADMA_CHAN2_Q1			0x11080	/* command response */
@@ -124,6 +125,8 @@
 /* Ring pointer registers */
 #define IW693_TXBD_RDPTR		(ADMA_CHAN0_Q0 + ADMA_SRC_RW_PTR)
 #define IW693_TXBD_WRPTR		(ADMA_CHAN0_Q0 + ADMA_SRC_RW_PTR)
+#define IW693_RXBD_RDPTR		(ADMA_CHAN1_Q0 + ADMA_DST_RW_PTR)
+#define IW693_RXBD_WRPTR		(ADMA_CHAN1_Q0 + ADMA_DST_RW_PTR)
 #define IW693_EVTBD_RDPTR		(ADMA_CHAN1_Q1 + ADMA_DST_RW_PTR)
 #define IW693_EVTBD_WRPTR		(ADMA_CHAN1_Q1 + ADMA_DST_RW_PTR)
 
@@ -175,6 +178,13 @@ struct pcie_card {
 	u32				 last_write_index_with_irq;
 	/* There is no TX-done interrupt: poll for completion */
 	struct timer_list		 tx_poll_timer;
+
+	/* RX data ring */
+	struct nxpwifi_pcie_buf_desc	*rxbd_ring_vbase;
+	dma_addr_t			 rxbd_ring_pbase;
+	struct sk_buff			*rx_buf_list[NXPWIFI_PCIE_RXBD_NUM];
+	u32				 rxbd_wrptr;
+	u32				 rxbd_rdptr;
 
 	/* Event ring */
 	struct nxpwifi_pcie_buf_desc	*evtbd_ring_vbase;

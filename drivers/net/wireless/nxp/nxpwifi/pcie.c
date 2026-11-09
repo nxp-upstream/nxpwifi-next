@@ -384,8 +384,104 @@ static void nxpwifi_pcie_free_evtbd_ring(struct nxpwifi_adapter *adapter)
 	card->evtbd_ring_vbase = NULL;
 }
 
+/* Map @skb and hand RX descriptor @idx to the firmware */
+static int nxpwifi_pcie_rx_ring_attach_skb(struct nxpwifi_adapter *adapter,
+					   u32 idx, struct sk_buff *skb)
+{
+	struct pcie_card *card = adapter->card;
+	struct nxpwifi_pcie_buf_desc *bd = &card->rxbd_ring_vbase[idx];
+	dma_addr_t pa;
+
+	pa = dma_map_single(&card->dev->dev, skb->data,
+			    NXPWIFI_RX_DATA_BUF_SIZE, DMA_FROM_DEVICE);
+	if (dma_mapping_error(&card->dev->dev, pa)) {
+		card->rx_buf_list[idx] = NULL;
+		return -EIO;
+	}
+
+	card->rx_buf_list[idx] = skb;
+	bd->paddr = cpu_to_le64(pa);
+	bd->len = cpu_to_le16(NXPWIFI_RX_DATA_BUF_SIZE);
+	bd->flags = cpu_to_le16(NXPWIFI_ADMA_BD_FLAG_INT_EN |
+				NXPWIFI_ADMA_BD_FLAG_DST_HOST);
+	bd->pkt_size = 0;
+	bd->reserved = 0;
+
+	return 0;
+}
+
+static int nxpwifi_pcie_rx_ring_attach(struct nxpwifi_adapter *adapter,
+				       u32 idx)
+{
+	struct pcie_card *card = adapter->card;
+	struct sk_buff *skb;
+
+	skb = nxpwifi_alloc_dma_align_buf(NXPWIFI_RX_DATA_BUF_SIZE, GFP_ATOMIC);
+	if (!skb) {
+		card->rx_buf_list[idx] = NULL;
+		return -ENOMEM;
+	}
+
+	if (nxpwifi_pcie_rx_ring_attach_skb(adapter, idx, skb)) {
+		dev_kfree_skb_any(skb);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int nxpwifi_pcie_alloc_rxbd_ring(struct nxpwifi_adapter *adapter)
+{
+	struct pcie_card *card = adapter->card;
+	size_t size = sizeof(struct nxpwifi_pcie_buf_desc) *
+		      NXPWIFI_PCIE_RXBD_NUM;
+	int i;
+
+	card->rxbd_ring_vbase = dma_alloc_coherent(&card->dev->dev, size,
+						   &card->rxbd_ring_pbase,
+						   GFP_KERNEL);
+	if (!card->rxbd_ring_vbase)
+		return -ENOMEM;
+
+	for (i = 0; i < NXPWIFI_PCIE_RXBD_NUM; i++) {
+		if (nxpwifi_pcie_rx_ring_attach(adapter, i))
+			return -ENOMEM;
+	}
+
+	card->rxbd_wrptr = NXPWIFI_PCIE_RXBD_NUM;
+	card->rxbd_rdptr = 0;
+
+	return 0;
+}
+
+static void nxpwifi_pcie_free_rxbd_ring(struct nxpwifi_adapter *adapter)
+{
+	struct pcie_card *card = adapter->card;
+	size_t size = sizeof(struct nxpwifi_pcie_buf_desc) *
+		      NXPWIFI_PCIE_RXBD_NUM;
+	int i;
+
+	for (i = 0; i < NXPWIFI_PCIE_RXBD_NUM; i++) {
+		if (!card->rx_buf_list[i])
+			continue;
+
+		dma_unmap_single(&card->dev->dev,
+				 le64_to_cpu(card->rxbd_ring_vbase[i].paddr),
+				 NXPWIFI_RX_DATA_BUF_SIZE, DMA_FROM_DEVICE);
+		dev_kfree_skb_any(card->rx_buf_list[i]);
+		card->rx_buf_list[i] = NULL;
+	}
+
+	if (card->rxbd_ring_vbase)
+		dma_free_coherent(&card->dev->dev, size,
+				  card->rxbd_ring_vbase,
+				  card->rxbd_ring_pbase);
+	card->rxbd_ring_vbase = NULL;
+}
+
 enum nxpwifi_adma_type {
 	NXPWIFI_ADMA_TX_DATA,
+	NXPWIFI_ADMA_RX_DATA,
 	NXPWIFI_ADMA_EVENT,
 	NXPWIFI_ADMA_CMD,
 	NXPWIFI_ADMA_CMDRESP,
@@ -416,6 +512,10 @@ static void nxpwifi_pcie_init_adma(struct nxpwifi_adapter *adapter,
 	case NXPWIFI_ADMA_TX_DATA:
 		q_addr = ADMA_CHAN0_Q0;
 		direction = ADMA_HOST_TO_DEVICE;
+		break;
+	case NXPWIFI_ADMA_RX_DATA:
+		q_addr = ADMA_CHAN1_Q0;
+		direction = ADMA_DEVICE_TO_HOST;
 		break;
 	case NXPWIFI_ADMA_EVENT:
 		q_addr = ADMA_CHAN1_Q1;
@@ -479,6 +579,8 @@ static void nxpwifi_pcie_init_adma_rings(struct nxpwifi_adapter *adapter)
 
 	nxpwifi_pcie_init_adma(adapter, NXPWIFI_ADMA_TX_DATA,
 			       card->txbd_ring_pbase, true);
+	nxpwifi_pcie_init_adma(adapter, NXPWIFI_ADMA_RX_DATA,
+			       card->rxbd_ring_pbase, true);
 	nxpwifi_pcie_init_adma(adapter, NXPWIFI_ADMA_EVENT,
 			       card->evtbd_ring_pbase, true);
 	nxpwifi_pcie_init_adma(adapter, NXPWIFI_ADMA_CMD, 0, true);
@@ -528,8 +630,14 @@ static int nxpwifi_pcie_init(struct nxpwifi_adapter *adapter)
 	if (ret)
 		goto err_tx;
 
+	ret = nxpwifi_pcie_alloc_rxbd_ring(adapter);
+	if (ret)
+		goto err_rx;
+
 	return 0;
 
+err_rx:
+	nxpwifi_pcie_free_rxbd_ring(adapter);
 err_tx:
 	nxpwifi_pcie_free_txbd_ring(adapter);
 err_evt:
@@ -565,6 +673,7 @@ static void nxpwifi_pcie_cleanup(struct nxpwifi_adapter *adapter)
 		dev_kfree_skb_any(card->cmd_resp_buf);
 		card->cmd_resp_buf = NULL;
 	}
+	nxpwifi_pcie_free_rxbd_ring(adapter);
 	nxpwifi_pcie_free_txbd_ring(adapter);
 	nxpwifi_pcie_free_evtbd_ring(adapter);
 }
@@ -838,6 +947,125 @@ static void nxpwifi_pcie_send_data_complete(struct nxpwifi_adapter *adapter)
 		adapter->data_sent = nxpwifi_pcie_get_max_msdu_cnt(card) < 2;
 }
 
+static bool nxpwifi_pcie_rx_has_pending_buffers(struct pcie_card *card,
+						u32 rdptr)
+{
+	return (card->rxbd_rdptr & ADMA_RW_PTR_WRAP_MASK) !=
+	       (rdptr & ADMA_RW_PTR_WRAP_MASK);
+}
+
+/*
+ * Advance the RX ring and publish the write pointer, which tells the
+ * firmware that one more descriptor is available to it.
+ */
+static void nxpwifi_pcie_rx_ring_move_rdwrptr(struct pcie_card *card)
+{
+	card->rxbd_rdptr = (card->rxbd_rdptr + 1) & ADMA_RW_PTR_WRAP_MASK;
+	card->rxbd_wrptr = (card->rxbd_wrptr + 1) & ADMA_RW_PTR_WRAP_MASK;
+
+	nxpwifi_pcie_write_reg(card, IW693_RXBD_WRPTR, card->rxbd_wrptr);
+}
+
+/*
+ * Detach every filled RX buffer, pass it to the core and attach a fresh
+ * buffer in its place. The buffer layout is [u16 len][u16 type][RxPD ...]
+ * where len includes the 4-byte interface header. If no replacement buffer
+ * can be had, the frame is dropped and its buffer is reused, so the ring
+ * never loses a descriptor.
+ */
+static void nxpwifi_pcie_process_recv_data(struct nxpwifi_adapter *adapter)
+{
+	struct pcie_card *card = adapter->card;
+	struct sk_buff *skb, *new_skb;
+	u32 fw_rdptr, rd_index;
+	u16 rx_len, rx_type;
+	__le64 paddr;
+
+	/* Frames left in the ring are read after the wakeup */
+	if (nxpwifi_pcie_fw_asleep(adapter))
+		return;
+
+	fw_rdptr = nxpwifi_pcie_read_reg(card, IW693_RXBD_RDPTR) >>
+		   ADMA_Q_RD_PTR_SHIFT;
+
+	while (nxpwifi_pcie_rx_has_pending_buffers(card, fw_rdptr)) {
+		if (atomic_read(&adapter->rx_pending) > HIGH_RX_PENDING) {
+			/*
+			 * Let the rx work drain; it re-queues main_work. The
+			 * frames left in the ring get no new interrupt, so arm
+			 * the poll timer to make main_work read the ring again.
+			 */
+			adapter->delay_main_work = true;
+			mod_timer(&card->tx_poll_timer, jiffies + 1);
+			break;
+		}
+
+		rd_index = card->rxbd_rdptr & (NXPWIFI_PCIE_RXBD_NUM - 1);
+		skb = card->rx_buf_list[rd_index];
+		if (!skb) {
+			nxpwifi_dbg(adapter, ERROR,
+				    "RECV DATA: no buffer at idx %u\n",
+				    rd_index);
+			if (nxpwifi_pcie_rx_ring_attach(adapter, rd_index))
+				break;
+			nxpwifi_pcie_rx_ring_move_rdwrptr(card);
+			goto next;
+		}
+
+		paddr = card->rxbd_ring_vbase[rd_index].paddr;
+		dma_unmap_single(&card->dev->dev, le64_to_cpu(paddr),
+				 NXPWIFI_RX_DATA_BUF_SIZE, DMA_FROM_DEVICE);
+		card->rx_buf_list[rd_index] = NULL;
+
+		rx_len = get_unaligned_le16(skb->data);
+		rx_type = get_unaligned_le16(skb->data + 2);
+
+		if (rx_len <= INTF_HEADER_LEN ||
+		    rx_len > NXPWIFI_RX_DATA_BUF_SIZE ||
+		    rx_type != NXPWIFI_TYPE_DATA) {
+			nxpwifi_dbg(adapter, ERROR,
+				    "RECV DATA: drop len=%u type=%u\n",
+				    rx_len, rx_type);
+			goto recycle;
+		}
+
+		new_skb = nxpwifi_alloc_dma_align_buf(NXPWIFI_RX_DATA_BUF_SIZE,
+						      GFP_ATOMIC);
+		if (!new_skb) {
+			nxpwifi_dbg(adapter, ERROR,
+				    "RECV DATA: no memory, dropping frame\n");
+			goto recycle;
+		}
+
+		skb_put(skb, rx_len);
+		skb_pull(skb, INTF_HEADER_LEN);
+
+		if (adapter->rx_work_enabled) {
+			skb_queue_tail(&adapter->rx_data_q, skb);
+			adapter->data_received = true;
+			atomic_inc(&adapter->rx_pending);
+		} else {
+			nxpwifi_handle_rx_packet(adapter, skb);
+		}
+		skb = new_skb;
+
+recycle:
+		/* @skb is the buffer to give back: reset it and map it again */
+		skb_trim(skb, 0);
+		if (nxpwifi_pcie_rx_ring_attach_skb(adapter, rd_index, skb)) {
+			dev_kfree_skb_any(skb);
+			nxpwifi_dbg(adapter, ERROR,
+				    "RECV DATA: remap failed idx %u\n",
+				    rd_index);
+			break;
+		}
+		nxpwifi_pcie_rx_ring_move_rdwrptr(card);
+next:
+		fw_rdptr = nxpwifi_pcie_read_reg(card, IW693_RXBD_RDPTR) >>
+			   ADMA_Q_RD_PTR_SHIFT;
+	}
+}
+
 static int nxpwifi_pcie_process_int_status(struct nxpwifi_adapter *adapter,
 					   u8 istat)
 {
@@ -874,6 +1102,9 @@ static int nxpwifi_pcie_process_int_status(struct nxpwifi_adapter *adapter,
 			card->vdll_pending = false;
 			adapter->cmd_sent = false;
 		}
+
+		if (status & IW693_HOST_INTR_UPLD_RDY)
+			nxpwifi_pcie_process_recv_data(adapter);
 
 		if ((status & IW693_HOST_INTR_EVENT_RDY) ||
 		    nxpwifi_pcie_evt_ring_pending(card))
@@ -912,6 +1143,15 @@ static int nxpwifi_pcie_process_int_status(struct nxpwifi_adapter *adapter,
 	 */
 	if (!adapter->event_received && nxpwifi_pcie_evt_ring_pending(card))
 		nxpwifi_pcie_process_event_ready(adapter);
+
+	/*
+	 * Same for RX: when the RX path was paused (too many frames waiting
+	 * for the rx work) the UPLD_RDY bit has already been cleared, and once
+	 * the ring is full the firmware raises no new interrupt. Read the ring
+	 * pointer directly so that the frames left in it are picked up.
+	 * process_recv_data() pauses again by itself if still too busy.
+	 */
+	nxpwifi_pcie_process_recv_data(adapter);
 
 	/* No TX-done interrupt: poll for completion while frames are queued */
 	if (nxpwifi_pcie_is_tx_pending(card)) {
@@ -1228,6 +1468,7 @@ static void nxpwifi_pcie_init_fw(struct nxpwifi_adapter *adapter)
 {
 	struct pcie_card *card = adapter->card;
 
+	nxpwifi_pcie_write_reg(card, IW693_RXBD_WRPTR, card->rxbd_wrptr);
 	nxpwifi_pcie_write_reg(card, IW693_EVTBD_WRPTR, card->evtbd_wrptr);
 }
 
