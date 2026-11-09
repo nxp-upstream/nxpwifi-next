@@ -14,6 +14,13 @@
 #include "cfg80211.h"
 #include "11n.h"
 
+/*
+ * Serialise adapter bring-up: one function at a time downloads the firmware
+ * and runs its init. Taken in nxpwifi_add_card() or nxpwifi_reinit_sw() and
+ * released when the firmware callback finishes, or when setup fails earlier.
+ */
+static DEFINE_SEMAPHORE(nxpwifi_add_card_sem, 1);
+
 #define VERSION	"1.0"
 
 static unsigned int debug_mask = NXPWIFI_DEFAULT_DEBUG_MASK;
@@ -623,8 +630,11 @@ static int _nxpwifi_fw_dpc(const struct firmware *firmware, void *context)
 
 	rtnl_lock();
 	/* Create station interface by default */
-	wdev = nxpwifi_add_virtual_intf(adapter->wiphy, "mlan%d", NET_NAME_ENUM,
-					NL80211_IFTYPE_STATION, NULL);
+	wdev = nxpwifi_add_virtual_intf(adapter->wiphy,
+					adapter->second_mac ? "mmlan%d" :
+					"mlan%d", NET_NAME_ENUM,
+					NL80211_IFTYPE_STATION,	NULL);
+
 	if (IS_ERR(wdev)) {
 		nxpwifi_dbg(adapter, ERROR,
 			    "cannot create default STA interface\n");
@@ -633,8 +643,11 @@ static int _nxpwifi_fw_dpc(const struct firmware *firmware, void *context)
 		goto err_add_intf;
 	}
 
-	wdev = nxpwifi_add_virtual_intf(adapter->wiphy, "uap%d", NET_NAME_ENUM,
+	wdev = nxpwifi_add_virtual_intf(adapter->wiphy,
+					adapter->second_mac ? "muap%d" :
+					"uap%d", NET_NAME_ENUM,
 					NL80211_IFTYPE_AP, NULL);
+
 	if (IS_ERR(wdev)) {
 		nxpwifi_dbg(adapter, ERROR,
 			    "cannot create AP interface\n");
@@ -688,6 +701,8 @@ done:
 
 	/* Tell all current and future waiters we're finished */
 	complete_all(fw_done);
+
+	up(&nxpwifi_add_card_sem);
 
 	return ret;
 }
@@ -1110,11 +1125,12 @@ void nxpwifi_drv_info_dump(struct nxpwifi_adapter *adapter)
 			     priv->netdev->name, priv->num_tx_timeout);
 	}
 
-	if (adapter->iface_type == NXPWIFI_SDIO) {
+	if (adapter->iface_type == NXPWIFI_SDIO)
 		p += sprintf(p, "\n=== %s register dump===\n", "SDIO");
-		if (adapter->if_ops.reg_dump)
-			p += adapter->if_ops.reg_dump(adapter, p);
-	}
+	else if (adapter->iface_type == NXPWIFI_PCIE)
+		p += sprintf(p, "\n=== %s register dump===\n", "PCIe");
+	if (adapter->if_ops.reg_dump)
+		p += adapter->if_ops.reg_dump(adapter, p);
 	p += sprintf(p, "\n=== more debug information\n");
 	debug_info = kzalloc_obj(*debug_info);
 	if (debug_info) {
@@ -1429,6 +1445,8 @@ nxpwifi_reinit_sw(struct nxpwifi_adapter *adapter)
 {
 	int ret = 0;
 
+	down(&nxpwifi_add_card_sem);
+
 	nxpwifi_init_lock_list(adapter);
 	if (adapter->if_ops.up_dev)
 		adapter->if_ops.up_dev(adapter);
@@ -1484,7 +1502,7 @@ nxpwifi_reinit_sw(struct nxpwifi_adapter *adapter)
 		goto err_init_fw;
 	}
 
-	/* _nxpwifi_fw_dpc() does its own cleanup */
+	/* _nxpwifi_fw_dpc() does its own cleanup and releases the sem */
 	ret = _nxpwifi_fw_dpc(adapter->firmware, adapter);
 	if (ret) {
 		pr_err("Failed to bring up adapter: %d\n", ret);
@@ -1510,6 +1528,7 @@ err_kmalloc:
 	}
 
 	complete_all(adapter->fw_done);
+	up(&nxpwifi_add_card_sem);
 	nxpwifi_dbg(adapter, INFO, "%s, error\n", __func__);
 
 	return ret;
@@ -1524,6 +1543,8 @@ nxpwifi_add_card(void *card, struct completion *fw_done,
 {
 	struct nxpwifi_adapter *adapter;
 	int ret = 0;
+
+	down(&nxpwifi_add_card_sem);
 
 	adapter = nxpwifi_register(card, dev, if_ops);
 	if (IS_ERR(adapter)) {
@@ -1609,6 +1630,7 @@ err_kmalloc:
 	nxpwifi_free_adapter(adapter);
 
 err_init_sw:
+	up(&nxpwifi_add_card_sem);
 
 	return ret;
 }

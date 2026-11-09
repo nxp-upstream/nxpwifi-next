@@ -21,3 +21,15 @@ config NXPWIFI_SDIO
 
 	  If you choose to build it as a module, it will be called
 	  nxpwifi_sdio.
+
+config NXPWIFI_PCIE
+	tristate "NXP WiFi Driver for IW693 (PCIe)"
+	depends on NXPWIFI && PCI
+	select FW_LOADER
+	select WANT_DEV_COREDUMP
+	help
+	  This adds support for wireless adapters based on NXP
+	  IW693/AW693 PCIe interface.
+
+	  If you choose to build it as a module, it will be called
+	  nxpwifi_pcie.

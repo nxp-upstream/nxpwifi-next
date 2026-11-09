@@ -36,4 +36,7 @@ obj-$(CONFIG_NXPWIFI) += nxpwifi.o
 nxpwifi_sdio-y += sdio.o
 obj-$(CONFIG_NXPWIFI_SDIO) += nxpwifi_sdio.o
 
+nxpwifi_pcie-y += pcie.o
+obj-$(CONFIG_NXPWIFI_PCIE) += nxpwifi_pcie.o
+
 ccflags-y += -D__CHECK_ENDIAN

@@ -251,7 +251,8 @@ enum NXPWIFI_PS_STATE {
 };
 
 enum nxpwifi_iface_type {
-	NXPWIFI_SDIO
+	NXPWIFI_SDIO,
+	NXPWIFI_PCIE
 };
 
 struct nxpwifi_add_ba_param {
@@ -958,6 +959,7 @@ struct nxpwifi_adapter {
 	u32 enable_net_mon;
 	bool wowlan_enabled;
 	bool chandef_valid;
+	bool second_mac;
 	struct cfg80211_chan_def chandef;
 	atomic_t uap_count;
 	/* RF test mode state, protected by mfg_lock */
