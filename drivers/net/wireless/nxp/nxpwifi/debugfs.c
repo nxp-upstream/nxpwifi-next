@@ -1023,6 +1023,10 @@ nxpwifi_twt_information_write(struct file *file, const char __user *ubuf,
  *            <short_pre> <sub_ch> <sgi> <adv_coding> <txbf> <gf> <stbc>
  *            <bw> <num_pkt> <max_pe> <beam_change> <dcm> <doppler>
  *            <midp> <qnum> <bssid>
+ *   he_tb_tx <enable> <qnum> <aid> <axq_mu_timer> <tx_power>
+ *   trigger_frame <enable> <standalone_hetb> <type> <subtype> <duration>
+ *                 <16 common info fields> <8 user info fields>
+ *                 <4 basic trigger user info fields>
  *
  * "key=value" is accepted as well as "key value". All commands except
  * rf_test_mode are rejected while RF test mode is off. Normal operation
@@ -1341,6 +1345,98 @@ static int nxpwifi_mfg_tx_frame(struct nxpwifi_private *priv, char *args,
 	return ret;
 }
 
+static int nxpwifi_mfg_he_tb_tx(struct nxpwifi_private *priv, char *args,
+				struct nxpwifi_mfg_cmd *cmd)
+{
+	struct nxpwifi_mfg_state *mfg = &priv->adapter->mfg;
+	struct nxpwifi_mfg_he_tb_tx *tb = &cmd->param.he_tb_tx;
+	int n, ret;
+
+	n = sscanf(args, "%hu %hu %hu %hu %hd", &tb->enable, &tb->qnum,
+		   &tb->aid, &tb->axq_mu_timer, &tb->tx_power);
+	if (n < 1 || tb->enable > 1)
+		return -EINVAL;
+
+	if (tb->enable) {
+		if (n != 5 ||
+		    tb->tx_power < NXPWIFI_MFG_HE_TB_TX_POWER_MIN ||
+		    tb->tx_power > NXPWIFI_MFG_HE_TB_TX_POWER_MAX)
+			return -EINVAL;
+	} else {
+		memset(tb, 0, sizeof(*tb));
+	}
+
+	cmd->mfg_cmd = MFG_CMD_CONFIG_MAC_HE_TB_TX;
+	ret = nxpwifi_mfg_send(priv, cmd);
+	if (!ret)
+		mfg->he_tb_tx = *tb;
+
+	return ret;
+}
+
+#define NXPWIFI_MFG_TRIGGER_FRAME_ARGS	33
+
+static int nxpwifi_mfg_trigger_frame(struct nxpwifi_private *priv,
+				     char *args, struct nxpwifi_mfg_cmd *cmd)
+{
+	struct nxpwifi_mfg_state *mfg = &priv->adapter->mfg;
+	struct nxpwifi_mfg_trigger_frame *tf = &cmd->param.trigger_frame;
+	s64 v[NXPWIFI_MFG_TRIGGER_FRAME_ARGS];
+	int n, ret;
+
+	n = nxpwifi_mfg_parse_ints(args, v, ARRAY_SIZE(v));
+	if (n < 1 || v[0] < 0 || v[0] > 1)
+		return -EINVAL;
+
+	memset(tf, 0, sizeof(*tf));
+	if (v[0]) {
+		if (n != ARRAY_SIZE(v))
+			return -EINVAL;
+		tf->enable_tx = v[0];
+		tf->standalone_hetb = v[1];
+		tf->frame_type = v[2];
+		tf->frame_subtype = v[3];
+		tf->duration = v[4];
+		tf->trigger_type = v[5];
+		tf->ul_len = v[6];
+		tf->more_tf = v[7];
+		tf->cs_required = v[8];
+		tf->ul_bw = v[9];
+		tf->ltf_type = v[10];
+		tf->ltf_mode = v[11];
+		tf->ltf_symbol = v[12];
+		tf->ul_stbc = v[13];
+		tf->ldpc_ess = v[14];
+		tf->ap_tx_pwr = v[15];
+		tf->pre_fec_pad_fct = v[16];
+		tf->pe_disambig = v[17];
+		tf->spatial_reuse = v[18];
+		tf->doppler = v[19];
+		tf->he_sig2 = v[20];
+		tf->aid12 = v[21];
+		tf->ru_alloc_reg = v[22];
+		tf->ru_alloc = v[23];
+		tf->ul_coding_type = v[24];
+		tf->ul_mcs = v[25];
+		tf->ul_dcm = v[26];
+		tf->ss_alloc = v[27];
+		tf->ul_target_rssi = v[28];
+		tf->mpdu_mu_sf = v[29];
+		tf->tid_al = v[30];
+		tf->ac_pl = v[31];
+		tf->pref_ac = v[32];
+	} else if (n != 1) {
+		return -EINVAL;
+	}
+
+	cmd->mfg_cmd = MFG_CMD_CONFIG_TRIGGER_FRAME;
+	ret = nxpwifi_mfg_send(priv, cmd);
+	if (!ret)
+		mfg->trigger_frame = *tf;
+
+	return ret;
+}
+
 static const struct nxpwifi_mfg_op {
 	const char *name;
 	int (*handler)(struct nxpwifi_private *priv, char *args,
@@ -1356,6 +1452,8 @@ static const struct nxpwifi_mfg_op {
 	{ "get_and_reset_per", nxpwifi_mfg_get_per },
 	{ "tx_continuous", nxpwifi_mfg_tx_cont },
 	{ "tx_frame", nxpwifi_mfg_tx_frame },
+	{ "he_tb_tx", nxpwifi_mfg_he_tb_tx },
+	{ "trigger_frame", nxpwifi_mfg_trigger_frame },
 };
 
 static ssize_t
@@ -1420,6 +1518,8 @@ static int nxpwifi_rf_test_show(struct seq_file *s, void *data)
 	const struct nxpwifi_mfg_state *mfg = &adapter->mfg;
 	const struct nxpwifi_mfg_tx_cont *tc = &mfg->tx_cont;
 	const struct nxpwifi_mfg_tx_frame *tf = &mfg->tx_frame;
+	const struct nxpwifi_mfg_he_tb_tx *tb = &mfg->he_tb_tx;
+	const struct nxpwifi_mfg_trigger_frame *trig = &mfg->trigger_frame;
 
 	mutex_lock(&adapter->mfg_lock);
 
@@ -1458,6 +1558,34 @@ static int nxpwifi_rf_test_show(struct seq_file *s, void *data)
 			   tf->signal_bw, tf->num_pkt, tf->max_pe,
 			   tf->beam_change, tf->dcm, tf->doppler, tf->midp,
 			   tf->qnum, tf->bssid);
+	}
+	seq_putc(s, '\n');
+
+	seq_printf(s, "he_tb_tx=%u", tb->enable);
+	if (tb->enable)
+		seq_printf(s, " %u %u %u %d", tb->qnum, tb->aid,
+			   tb->axq_mu_timer, tb->tx_power);
+	seq_putc(s, '\n');
+
+	seq_printf(s, "trigger_frame=%u", trig->enable_tx);
+	if (trig->enable_tx) {
+		seq_printf(s, " %u %u %u %u", trig->standalone_hetb,
+			   trig->frame_type, trig->frame_subtype,
+			   trig->duration);
+		seq_printf(s,
+			   " %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
+			   trig->trigger_type, trig->ul_len, trig->more_tf,
+			   trig->cs_required, trig->ul_bw, trig->ltf_type,
+			   trig->ltf_mode, trig->ltf_symbol, trig->ul_stbc,
+			   trig->ldpc_ess, trig->ap_tx_pwr,
+			   trig->pre_fec_pad_fct, trig->pe_disambig,
+			   trig->spatial_reuse, trig->doppler, trig->he_sig2);
+		seq_printf(s, " %u %u %u %u %u %u %u %u %u %u %u %u",
+			   trig->aid12, trig->ru_alloc_reg, trig->ru_alloc,
+			   trig->ul_coding_type, trig->ul_mcs, trig->ul_dcm,
+			   trig->ss_alloc, trig->ul_target_rssi,
+			   trig->mpdu_mu_sf, trig->tid_al, trig->ac_pl,
+			   trig->pref_ac);
 	}
 	seq_putc(s, '\n');
 
