@@ -666,6 +666,19 @@ struct nxpwifi_ds_misc_gen_ie {
 	u8 ie_data[IEEE_MAX_IE_SIZE];
 };
 
+/* Up to 14 2.4 GHz and 28 5 GHz channels, the firmware table size */
+#define NXPWIFI_MAX_CHAN_ATTR	42
+
+struct nxpwifi_chan_attr {
+	u8 chan;
+	u8 flags;
+} __packed;
+
+struct nxpwifi_chan_attr_cfg {
+	u16 num;
+	struct nxpwifi_chan_attr attr[NXPWIFI_MAX_CHAN_ATTR];
+};
+
 struct nxpwifi_ds_misc_cmd {
 	u32 len;
 	u8 cmd[NXPWIFI_SIZE_OF_CMD_BUFFER];

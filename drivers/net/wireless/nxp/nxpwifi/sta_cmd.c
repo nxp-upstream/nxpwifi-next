@@ -2871,12 +2871,23 @@ nxpwifi_cmd_sta_chan_region_cfg(struct nxpwifi_private *priv,
 				u16 cmd_action, u32 cmd_type)
 {
 	struct host_cmd_ds_chan_region_cfg *reg = &cmd->params.reg_cfg;
+	struct nxpwifi_chan_attr_cfg *ca = data_buf;
+	struct nxpwifi_ie_types_header *tlv;
+	u16 len;
 
 	cmd->command = cpu_to_le16(HOST_CMD_CHAN_REGION_CFG);
 	cmd->size = cpu_to_le16(sizeof(*reg) + S_DS_GEN);
+	reg->action = cpu_to_le16(cmd_action);
 
-	if (cmd_action == HOST_ACT_GEN_GET)
-		reg->action = cpu_to_le16(cmd_action);
+	if (cmd_action != HOST_ACT_GEN_SET || !ca)
+		return 0;
+
+	len = min_t(u16, ca->num, NXPWIFI_MAX_CHAN_ATTR) * sizeof(ca->attr[0]);
+	tlv = (struct nxpwifi_ie_types_header *)((u8 *)reg + sizeof(*reg));
+	tlv->type = cpu_to_le16(TLV_TYPE_CHAN_ATTR_CFG);
+	tlv->len = cpu_to_le16(len);
+	memcpy((u8 *)tlv + sizeof(*tlv), ca->attr, len);
+	le16_add_cpu(&cmd->size, sizeof(*tlv) + len);
 
 	return 0;
 }

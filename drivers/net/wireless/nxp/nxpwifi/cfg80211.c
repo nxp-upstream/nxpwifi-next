@@ -565,6 +565,83 @@ int nxpwifi_send_domain_info_cmd_fw(struct wiphy *wiphy, enum nl80211_band band)
 	return ret;
 }
 
+static u8 nxpwifi_chan_attr_flags(u32 flags)
+{
+	u8 attr = 0;
+
+	if (flags & IEEE80211_CHAN_DISABLED)
+		attr |= NXPWIFI_CHANNEL_DISABLED;
+	if (flags & IEEE80211_CHAN_NO_IR)
+		attr |= NXPWIFI_CHANNEL_PASSIVE;
+	if (flags & IEEE80211_CHAN_RADAR)
+		attr |= NXPWIFI_CHANNEL_DFS;
+	if ((flags & IEEE80211_CHAN_NO_HT40MINUS) &&
+	    (flags & IEEE80211_CHAN_NO_HT40PLUS))
+		attr |= NXPWIFI_CHANNEL_NOHT40;
+	if (flags & IEEE80211_CHAN_NO_80MHZ)
+		attr |= NXPWIFI_CHANNEL_NOHT80;
+
+	return attr;
+}
+
+/*
+ * Download the channel attributes (enabled, passive, DFS, bandwidth) to
+ * the firmware with HOST_CMD_CHAN_REGION_CFG SET. Firmware that enforces
+ * the regulatory rules (IW693 for one) only accepts a join on a 5 GHz
+ * channel that is present in this table; it does not fill it by itself.
+ * The table holds all 2.4 GHz channels first, then the 5 GHz channels
+ * starting with channel 36.
+ */
+static void nxpwifi_dnld_chan_attr(struct wiphy *wiphy)
+{
+	struct nxpwifi_adapter *adapter = nxpwifi_cfg80211_get_adapter(wiphy);
+	struct ieee80211_supported_band *sband;
+	struct nxpwifi_chan_attr_cfg *ca;
+	struct nxpwifi_private *priv;
+	int i;
+
+	sband = wiphy->bands[NL80211_BAND_2GHZ];
+	if (!sband)
+		return;
+
+	ca = kzalloc_obj(*ca);
+	if (!ca)
+		return;
+
+	for (i = 0; i < sband->n_channels && ca->num < NXPWIFI_MAX_CHAN_ATTR;
+	     i++, ca->num++) {
+		ca->attr[ca->num].chan = sband->channels[i].hw_value;
+		ca->attr[ca->num].flags =
+			nxpwifi_chan_attr_flags(sband->channels[i].flags);
+	}
+
+	sband = wiphy->bands[NL80211_BAND_5GHZ];
+	for (i = 0; sband && i < sband->n_channels &&
+	     ca->num < NXPWIFI_MAX_CHAN_ATTR; i++) {
+		u16 ch = sband->channels[i].hw_value;
+
+		/*
+		 * The firmware table starts at channel 36 and only holds
+		 * the 20 MHz channels: skip 4.9 GHz and 34/38/42/46, or
+		 * the firmware ignores the whole 5 GHz part.
+		 */
+		if (ch < 36 || (ch < 149 && ch % 4))
+			continue;
+		ca->attr[ca->num].chan = ch;
+		ca->attr[ca->num].flags =
+			nxpwifi_chan_attr_flags(sband->channels[i].flags);
+		ca->num++;
+	}
+
+	priv = nxpwifi_get_priv(adapter, NXPWIFI_BSS_ROLE_ANY);
+	/* the table is copied into the command, so ca can be freed */
+	if (priv && nxpwifi_send_cmd(priv, HOST_CMD_CHAN_REGION_CFG,
+				     HOST_ACT_GEN_SET, 0, ca, false))
+		nxpwifi_dbg(adapter, ERROR, "failed to set channel attributes\n");
+
+	kfree(ca);
+}
+
 static void nxpwifi_reg_apply_radar_flags(struct wiphy *wiphy)
 {
 	struct ieee80211_supported_band *sband;
@@ -627,6 +704,8 @@ static void nxpwifi_reg_notifier(struct wiphy *wiphy,
 			nxpwifi_send_domain_info_cmd_fw(wiphy,
 							NL80211_BAND_5GHZ);
 	}
+
+	nxpwifi_dnld_chan_attr(wiphy);
 }
 
 /*
