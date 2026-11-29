@@ -573,6 +573,8 @@ struct nxpwifi_private {
 	char version_str[NXPWIFI_VERSION_STR_LENGTH];
 #ifdef CONFIG_DEBUG_FS
 	struct dentry *dfs_dev_dir;
+	char *txpwrlimit_info;
+	size_t txpwrlimit_info_len;
 #endif
 	u16 current_key_index;
 	struct cfg80211_scan_request *scan_request;

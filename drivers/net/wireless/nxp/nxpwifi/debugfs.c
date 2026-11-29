@@ -7,6 +7,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/hex.h>
+#include <linux/seq_buf.h>
 #include <linux/seq_file.h>
 #include <linux/string_choices.h>
 
@@ -1710,6 +1711,298 @@ out:
 
 DEFINE_SHOW_STORE_ATTRIBUTE(nxpwifi_rf_test);
 
+#define NXPWIFI_TXPWRLIMIT_HDR_LEN	(2 * sizeof(__le16))
+#define NXPWIFI_TXPWRLIMIT_CMD_MAX	\
+	(S_DS_GEN + NXPWIFI_TXPWRLIMIT_HDR_LEN + NXPWIFI_MAX_TRPC_BUF)
+#define NXPWIFI_TXPWRLIMIT_FILE_MAX	(256 * 1024)
+#define NXPWIFI_TXPWRLIMIT_INFO_MAX	(16 * NXPWIFI_MAX_TRPC_BUF)
+
+/* Serializes txpwrlimit commands and the saved GET result. */
+static DEFINE_MUTEX(nxpwifi_txpwrlimit_lock);
+
+static char *nxpwifi_conf_clean_line(char *line)
+{
+	char *p = strchr(line, '#');
+
+	if (p)
+		*p = '\0';
+
+	return strim(line);
+}
+
+static void nxpwifi_txpwrlimit_format(const u8 *tlv, size_t len,
+				      struct seq_buf *s)
+{
+	const struct nxpwifi_ie_types_header *hdr;
+	u16 type, tlv_len;
+	size_t i;
+
+	while (len >= sizeof(*hdr)) {
+		hdr = (const void *)tlv;
+		type = le16_to_cpu(hdr->type);
+		tlv_len = le16_to_cpu(hdr->len);
+		if (sizeof(*hdr) + tlv_len > len)
+			break;
+
+		/* TRPC TLV: start freq (le16), width, channel, power pairs */
+		if (type == TLV_TYPE_CHANNEL_TRPC && tlv_len >= 4) {
+			const u8 *d = tlv + sizeof(*hdr);
+
+			seq_buf_printf(s,
+				       "StartFreq:%u ChanWidth:%u ChanNum:%u Pwr:",
+				       get_unaligned_le16(d), d[2], d[3]);
+			for (i = 4; i + 1 < tlv_len; i += 2)
+				seq_buf_printf(s, "%s%u,%u", i > 4 ? "," : "",
+					       d[i], d[i + 1]);
+			seq_buf_putc(s, '\n');
+		}
+
+		tlv += sizeof(*hdr) + tlv_len;
+		len -= sizeof(*hdr) + tlv_len;
+	}
+}
+
+/*
+ * Check that the TLVs of a SET block exactly fill the command payload, and
+ * that each TRPC TLV has the channel header (start freq, width, channel)
+ * followed by complete (modulation group, power) pairs.
+ */
+static bool nxpwifi_txpwrlimit_tlv_valid(const u8 *tlv, size_t len)
+{
+	const struct nxpwifi_ie_types_header *hdr;
+	size_t tlv_len;
+	u16 data_len;
+
+	while (len) {
+		if (len < sizeof(*hdr))
+			return false;
+		hdr = (const void *)tlv;
+		data_len = le16_to_cpu(hdr->len);
+		tlv_len = sizeof(*hdr) + data_len;
+		if (tlv_len > len)
+			return false;
+
+		if (le16_to_cpu(hdr->type) == TLV_TYPE_CHANNEL_TRPC &&
+		    (data_len < 4 || (data_len - 4) % 2))
+			return false;
+
+		tlv += tlv_len;
+		len -= tlv_len;
+	}
+
+	return true;
+}
+
+/* Send a TRPC command and append GET results to info. */
+static int nxpwifi_txpwrlimit_send(struct nxpwifi_private *priv,
+				   struct nxpwifi_ds_chan_trpc_cfg *ch_trpc,
+				   const u8 *cmd, size_t len,
+				   struct seq_buf *info)
+{
+	size_t tlv_len;
+	u16 action;
+	int ret;
+
+	if (len < S_DS_GEN + NXPWIFI_TXPWRLIMIT_HDR_LEN ||
+	    get_unaligned_le16(cmd) != HOST_CMD_CHAN_TRPC_CONFIG ||
+	    get_unaligned_le16(cmd + 2) != len)
+		return -EINVAL;
+
+	cmd += S_DS_GEN;
+	len -= S_DS_GEN;
+	action = get_unaligned_le16(cmd);
+	tlv_len = len - NXPWIFI_TXPWRLIMIT_HDR_LEN;
+	if ((action != HOST_ACT_GEN_GET && action != HOST_ACT_GEN_SET) ||
+	    (action == HOST_ACT_GEN_GET && tlv_len) ||
+	    (action == HOST_ACT_GEN_SET && !tlv_len))
+		return -EINVAL;
+
+	if (action == HOST_ACT_GEN_SET &&
+	    !nxpwifi_txpwrlimit_tlv_valid(cmd + NXPWIFI_TXPWRLIMIT_HDR_LEN,
+					  tlv_len))
+		return -EINVAL;
+
+	ch_trpc->action = action;
+	ch_trpc->subband = get_unaligned_le16(cmd + 2);
+	ch_trpc->len = len;
+	memcpy(ch_trpc->tlvbuffer, cmd + NXPWIFI_TXPWRLIMIT_HDR_LEN, tlv_len);
+
+	ret = nxpwifi_chan_trpc_cfg(priv, NXPWIFI_SYNC_CMD, ch_trpc);
+	if (ret || action != HOST_ACT_GEN_GET)
+		return ret;
+
+	seq_buf_printf(info, "SubBand:0x%02x\n", ch_trpc->subband);
+	nxpwifi_txpwrlimit_format(ch_trpc->tlvbuffer,
+				  ch_trpc->len - NXPWIFI_TXPWRLIMIT_HDR_LEN,
+				  info);
+
+	/* Do not keep a truncated result. */
+	if (seq_buf_has_overflowed(info))
+		return -ENOSPC;
+
+	return 0;
+}
+
+/*
+ * Load TRPC commands from a firmware file and apply the selected block,
+ * or all blocks if none is specified.
+ * Write "<file> [<block>]" to load TRPC commands from a firmware file.
+ * Apply all blocks if no block name is specified.
+ */
+static ssize_t
+nxpwifi_txpwrlimit_write(struct file *file, const char __user *ubuf,
+			 size_t count, loff_t *ppos)
+{
+	struct nxpwifi_private *priv = file->private_data;
+	struct nxpwifi_adapter *adapter = priv->adapter;
+	struct nxpwifi_ds_chan_trpc_cfg *ch_trpc = NULL;
+	char *buf, *name, *blk, *text = NULL, *info = NULL;
+	char *line, *tok, *pos;
+	const struct firmware *fw = NULL;
+	struct nxpwifi_private *sta_priv;
+	struct seq_buf info_buf;
+	size_t len = 0;
+	bool in_block = false, found = false, sel = false;
+	u8 *cmd = NULL;
+	int ret;
+
+	/* The TRPC command is handled by the STA command table only. */
+	sta_priv = nxpwifi_get_priv(adapter, NXPWIFI_BSS_ROLE_STA);
+	if (!sta_priv)
+		return -ENODEV;
+
+	if (count >= PAGE_SIZE)
+		return -E2BIG;
+
+	buf = memdup_user_nul(ubuf, count);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	blk = strim(buf);
+	name = strsep(&blk, " \t");
+	blk = blk ? strim(blk) : NULL;
+	if (!*name || (blk && strpbrk(blk, " \t"))) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	ret = request_firmware(&fw, name, adapter->dev);
+	if (ret) {
+		nxpwifi_dbg(adapter, ERROR, "txpwrlimit: cannot load %s: %d\n",
+			    name, ret);
+		goto out;
+	}
+	if (fw->size > NXPWIFI_TXPWRLIMIT_FILE_MAX) {
+		ret = -EFBIG;
+		goto out;
+	}
+
+	text = kvmalloc(fw->size + 1, GFP_KERNEL);
+	info = kvzalloc(NXPWIFI_TXPWRLIMIT_INFO_MAX, GFP_KERNEL);
+	cmd = kzalloc(NXPWIFI_TXPWRLIMIT_CMD_MAX, GFP_KERNEL);
+	ch_trpc = kzalloc_flex(*ch_trpc, tlvbuffer, NXPWIFI_MAX_TRPC_BUF,
+			       GFP_KERNEL);
+	if (!text || !info || !cmd || !ch_trpc) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	memcpy(text, fw->data, fw->size);
+	text[fw->size] = '\0';
+	seq_buf_init(&info_buf, info, NXPWIFI_TXPWRLIMIT_INFO_MAX);
+
+	ret = 0;
+	mutex_lock(&nxpwifi_txpwrlimit_lock);
+	pos = text;
+	while ((line = strsep(&pos, "\n"))) {
+		line = nxpwifi_conf_clean_line(line);
+		if (!*line)
+			continue;
+
+		/* Outside a block only a "<name>={" line is allowed. */
+		if (!in_block) {
+			len = strlen(line);
+			if (len < 2 || strcmp(line + len - 2, "={")) {
+				ret = -EINVAL;
+				break;
+			}
+
+			line[len - 2] = '\0';
+			sel = !blk || !strcmp(strim(line), blk);
+			in_block = true;
+			len = 0;
+			continue;
+		}
+
+		if (!strcmp(line, "}")) {
+			in_block = false;
+			if (!sel)
+				continue;
+			found = true;
+			ret = nxpwifi_txpwrlimit_send(sta_priv, ch_trpc, cmd,
+						      len, &info_buf);
+			if (ret)
+				break;
+			continue;
+		}
+
+		if (!sel)
+			continue;
+
+		while ((tok = strsep(&line, " \t"))) {
+			if (!*tok)
+				continue;
+			if (len == NXPWIFI_TXPWRLIMIT_CMD_MAX ||
+			    kstrtou8(tok, 16, &cmd[len])) {
+				ret = -EINVAL;
+				break;
+			}
+			len++;
+		}
+		if (ret)
+			break;
+	}
+	if (!ret && (in_block || !found))
+		ret = -EINVAL;
+
+	if (!ret && seq_buf_used(&info_buf)) {
+		kvfree(priv->txpwrlimit_info);
+		priv->txpwrlimit_info = info;
+		priv->txpwrlimit_info_len = seq_buf_used(&info_buf);
+		info = NULL;
+	}
+	mutex_unlock(&nxpwifi_txpwrlimit_lock);
+
+	if (ret)
+		nxpwifi_dbg(adapter, ERROR, "txpwrlimit: %s: error %d\n",
+			    name, ret);
+	else
+		ret = count;
+out:
+	kfree(ch_trpc);
+	kfree(cmd);
+	kvfree(info);
+	kvfree(text);
+	release_firmware(fw);
+	kfree(buf);
+	return ret;
+}
+
+static ssize_t
+nxpwifi_txpwrlimit_read(struct file *file, char __user *ubuf,
+			size_t count, loff_t *ppos)
+{
+	struct nxpwifi_private *priv = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&nxpwifi_txpwrlimit_lock);
+	ret = simple_read_from_buffer(ubuf, count, ppos,
+				      priv->txpwrlimit_info,
+				      priv->txpwrlimit_info_len);
+	mutex_unlock(&nxpwifi_txpwrlimit_lock);
+
+	return ret;
+}
+
 #define NXPWIFI_DFS_ADD_FILE(name) debugfs_create_file(#name, 0644,     \
 				   priv->dfs_dev_dir, priv,             \
 				   &nxpwifi_dfs_##name##_fops)
@@ -1751,6 +2044,7 @@ NXPWIFI_DFS_FILE_WRITE_OPS(twt_setup);
 NXPWIFI_DFS_FILE_WRITE_OPS(twt_teardown);
 NXPWIFI_DFS_FILE_READ_OPS(twt_report);
 NXPWIFI_DFS_FILE_WRITE_OPS(twt_information);
+NXPWIFI_DFS_FILE_OPS(txpwrlimit);
 
 /* Create per-netdev debugfs directory and files. */
 void
@@ -1783,6 +2077,8 @@ nxpwifi_dev_debugfs_init(struct nxpwifi_private *priv)
 	NXPWIFI_DFS_ADD_FILE(twt_information);
 	debugfs_create_file("rf_test", 0600, priv->dfs_dev_dir, priv,
 			    &nxpwifi_rf_test_fops);
+	debugfs_create_file("txpwrlimit", 0600, priv->dfs_dev_dir, priv,
+			    &nxpwifi_dfs_txpwrlimit_fops);
 }
 
 /* Remove per-netdev debugfs directory and files. */
@@ -1793,6 +2089,9 @@ nxpwifi_dev_debugfs_remove(struct nxpwifi_private *priv)
 		return;
 
 	debugfs_remove_recursive(priv->dfs_dev_dir);
+	kvfree(priv->txpwrlimit_info);
+	priv->txpwrlimit_info = NULL;
+	priv->txpwrlimit_info_len = 0;
 }
 
 /* Create top-level debugfs directory. */
