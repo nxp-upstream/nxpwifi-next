@@ -315,7 +315,7 @@ bool nxpwifi_is_channel_setting_allowable(struct nxpwifi_private *priv,
 
 	for (i = 0; i < adapter->priv_num; i++) {
 		tmp_priv = adapter->priv[i];
-		if (tmp_priv == priv)
+		if (tmp_priv == priv || !tmp_priv->netdev)
 			continue;
 
 		set_chan = NULL;
