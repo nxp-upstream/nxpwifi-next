@@ -159,7 +159,9 @@ nxpwifi_del_rx_reorder_entry(struct nxpwifi_private *priv,
 	tid = tbl->tid;
 
 	atomic_set(&priv->adapter->rx_ba_teardown_pending, 1);
-	flush_workqueue(priv->adapter->rx_workqueue);
+	/* already destroyed when called from nxpwifi_uninit_sw() */
+	if (priv->adapter->rx_workqueue)
+		flush_workqueue(priv->adapter->rx_workqueue);
 
 	start_win = (tbl->start_win + tbl->win_size) & (MAX_TID_VALUE - 1);
 	nxpwifi_11n_dispatch_pkt_until_start_win(priv, tbl, start_win);
