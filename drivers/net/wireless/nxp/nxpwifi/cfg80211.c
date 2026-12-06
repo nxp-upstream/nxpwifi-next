@@ -3511,11 +3511,14 @@ static int nxpwifi_cfg80211_get_channel(struct wiphy *wiphy,
 	    cfg80211_chandef_valid(&priv->bss_chandef)) {
 		*chandef = priv->bss_chandef;
 		ret = 0;
-	} else if (priv->media_connected) {
+	} else if (GET_BSS_ROLE(priv) == NXPWIFI_BSS_ROLE_STA &&
+		   priv->media_connected) {
 		curr_bss = &priv->curr_bss_params.bss_descriptor;
 		band = nxpwifi_band_to_radio_type(priv->curr_bss_params.band);
 		freq = ieee80211_channel_to_frequency(curr_bss->channel, band);
 		chan = ieee80211_get_channel(wiphy, freq);
+		if (!chan)
+			return -ENODATA;
 
 		if (priv->ht_param_present) {
 			chan_type = nxpwifi_get_chan_type(priv);
