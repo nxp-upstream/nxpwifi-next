@@ -232,7 +232,8 @@ static void nxpwifi_init_adapter(struct nxpwifi_adapter *adapter)
 	clear_bit(NXPWIFI_IS_HS_CONFIGURED, &adapter->work_flags);
 	adapter->hs_cfg.conditions = cpu_to_le32(HS_CFG_COND_DEF);
 	adapter->hs_cfg.gpio = HS_CFG_GPIO_DEF;
-	adapter->hs_cfg.gap = HS_CFG_GAP_DEF;
+	adapter->hs_cfg.gap = adapter->iface_type == NXPWIFI_PCIE ?
+			      HS_CFG_GAP_PCIE_DEF : HS_CFG_GAP_DEF;
 	adapter->hs_activated = false;
 
 	memset(adapter->event_body, 0, sizeof(adapter->event_body));

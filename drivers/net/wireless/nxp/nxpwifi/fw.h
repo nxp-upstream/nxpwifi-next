@@ -480,6 +480,8 @@ enum nxpwifi_channel_flags {
 #define HS_CFG_COND_DEF			0x00000000
 #define HS_CFG_GPIO_DEF			0xff
 #define HS_CFG_GAP_DEF			0xff
+/* PCIe: host-ack mode (0xff) does not survive i.MX PCIe resume */
+#define HS_CFG_GAP_PCIE_DEF		0xc8
 #define HS_CFG_COND_BROADCAST_DATA	0x00000001
 #define HS_CFG_COND_UNICAST_DATA	0x00000002
 #define HS_CFG_COND_MAC_EVENT		0x00000004

@@ -1608,12 +1608,86 @@ static void nxpwifi_pcie_shutdown(struct pci_dev *pdev)
 	nxpwifi_pcie_remove(pdev);
 }
 
+/*
+ * Put the firmware into host sleep before the system suspends. The PCI
+ * core handles the rest: it saves config space, moves the function to a
+ * low-power state and arms PME (WAKE#) when the device may wake the
+ * system, which cfg80211 controls through set_wakeup().
+ */
+static int nxpwifi_pcie_suspend(struct device *dev)
+{
+	struct pcie_card *card = dev_get_drvdata(dev);
+	struct nxpwifi_adapter *adapter;
+
+	/* Might still be loading firmware */
+	wait_for_completion(&card->fw_done);
+
+	adapter = card->adapter;
+	if (!adapter) {
+		dev_warn(dev, "suspend: adapter not ready\n");
+		return 0;
+	}
+
+	if (!nxpwifi_enable_hs(adapter)) {
+		nxpwifi_dbg(adapter, ERROR,
+			    "suspend: enable host sleep failed\n");
+		clear_bit(NXPWIFI_IS_HS_ENABLING, &adapter->work_flags);
+		return -ETIMEDOUT;
+	}
+
+	flush_workqueue(adapter->workqueue);
+
+	/*
+	 * The interrupt of the sleep-confirm response can be handled after
+	 * host sleep got activated and then cancels it again. Suspending
+	 * without host sleep leaves the device inaccessible on resume, so
+	 * put the firmware back into a known state and fail this attempt.
+	 */
+	if (!adapter->hs_activated) {
+		nxpwifi_dbg(adapter, ERROR,
+			    "suspend: host sleep cancelled, aborting\n");
+		clear_bit(NXPWIFI_IS_HS_ENABLING, &adapter->work_flags);
+		nxpwifi_cancel_hs(nxpwifi_get_priv(adapter,
+						   NXPWIFI_BSS_ROLE_STA),
+				  NXPWIFI_SYNC_CMD);
+		return -EBUSY;
+	}
+
+	set_bit(NXPWIFI_IS_SUSPENDED, &adapter->work_flags);
+	clear_bit(NXPWIFI_IS_HS_ENABLING, &adapter->work_flags);
+
+	return 0;
+}
+
+static int nxpwifi_pcie_resume(struct device *dev)
+{
+	struct pcie_card *card = dev_get_drvdata(dev);
+	struct nxpwifi_adapter *adapter = card->adapter;
+
+	if (!adapter)
+		return 0;
+
+	if (!test_bit(NXPWIFI_IS_SUSPENDED, &adapter->work_flags))
+		return 0;
+
+	clear_bit(NXPWIFI_IS_SUSPENDED, &adapter->work_flags);
+
+	nxpwifi_cancel_hs(nxpwifi_get_priv(adapter, NXPWIFI_BSS_ROLE_STA),
+			  NXPWIFI_SYNC_CMD);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(nxpwifi_pcie_pm_ops, nxpwifi_pcie_suspend,
+				nxpwifi_pcie_resume);
+
 static struct pci_driver nxpwifi_pcie_driver = {
 	.name		= "nxpwifi_pcie",
 	.id_table	= nxpwifi_pcie_id_tbl,
 	.probe		= nxpwifi_pcie_probe,
 	.remove		= nxpwifi_pcie_remove,
 	.shutdown	= nxpwifi_pcie_shutdown,
+	.driver.pm	= pm_sleep_ptr(&nxpwifi_pcie_pm_ops),
 };
 
 module_pci_driver(nxpwifi_pcie_driver);
