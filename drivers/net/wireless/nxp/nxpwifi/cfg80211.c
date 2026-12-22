@@ -3192,6 +3192,8 @@ static int nxpwifi_cfg80211_resume(struct wiphy *wiphy)
 	priv = nxpwifi_get_priv(adapter, NXPWIFI_BSS_ROLE_STA);
 	nxpwifi_get_wakeup_reason(priv, HOST_ACT_GEN_GET, NXPWIFI_SYNC_CMD,
 				  &wakeup_reason);
+	nxpwifi_dbg(adapter, INFO, "info: host sleep wakeup reason %u\n",
+		    wakeup_reason.hs_wakeup_reason);
 	memset(&wakeup_report, 0, sizeof(struct cfg80211_wowlan_wakeup));
 
 	wakeup_report.pattern_idx = -1;
