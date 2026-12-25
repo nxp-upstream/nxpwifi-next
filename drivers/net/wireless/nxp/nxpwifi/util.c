@@ -469,6 +469,51 @@ void nxpwifi_host_mlme_disconnect(struct nxpwifi_private *priv,
 	}
 }
 
+/*
+ * Get the frequency a management frame was received on. The firmware
+ * reports the band (bits 0-1) and the channel (bits 5-13) in rx_info.
+ * Fall back to the remain-on-channel channel, then to the operating
+ * channel of the interface.
+ */
+static int nxpwifi_mgmt_rx_freq(struct nxpwifi_private *priv,
+				struct rxpd *rx_pd)
+{
+	u32 rx_info = le32_to_cpu(rx_pd->rx_info);
+	u8 chan = (rx_info & RXPD_CHAN_MASK) >> 5;
+	enum nl80211_band band;
+	int freq;
+
+	switch (rx_info & 0x3) {
+	case BAND_2GHZ:
+		band = NL80211_BAND_2GHZ;
+		break;
+	case BAND_5GHZ:
+		band = NL80211_BAND_5GHZ;
+		break;
+	case BAND_6GHZ:
+		band = NL80211_BAND_6GHZ;
+		break;
+	default:
+		band = NL80211_BAND_2GHZ;
+		chan = 0;
+		break;
+	}
+
+	if (chan) {
+		freq = ieee80211_channel_to_frequency(chan, band);
+		if (freq)
+			return freq;
+	}
+
+	if (priv->roc_cfg.cookie)
+		return priv->roc_cfg.chan.center_freq;
+
+	if (priv->bss_chandef.chan)
+		return priv->bss_chandef.chan->center_freq;
+
+	return 0;
+}
+
 /* Parse and forward received management packet to cfg80211. */
 int
 nxpwifi_process_mgmt_packet(struct nxpwifi_private *priv,
@@ -585,7 +630,7 @@ nxpwifi_process_mgmt_packet(struct nxpwifi_private *priv,
 				    ieee_hdr->addr2);
 	}
 
-	cfg80211_rx_mgmt(&priv->wdev, priv->roc_cfg.chan.center_freq,
+	cfg80211_rx_mgmt(&priv->wdev, nxpwifi_mgmt_rx_freq(priv, rx_pd),
 			 CAL_RSSI(rx_pd->snr, rx_pd->nf), skb->data, pkt_len,
 			 0);
 
