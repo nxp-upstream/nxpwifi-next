@@ -1168,6 +1168,22 @@ nxpwifi_get_priv(struct nxpwifi_adapter *adapter,
 	return ((i < adapter->priv_num) ? adapter->priv[i] : NULL);
 }
 
+/* firmware BSS type for an interface type */
+static inline u8 nxpwifi_iftype_to_bss_type(enum nl80211_iftype type)
+{
+	switch (type) {
+	case NL80211_IFTYPE_STATION:
+		return NXPWIFI_BSS_TYPE_STA;
+	case NL80211_IFTYPE_AP:
+		return NXPWIFI_BSS_TYPE_UAP;
+	case NL80211_IFTYPE_P2P_CLIENT:
+	case NL80211_IFTYPE_P2P_GO:
+		return NXPWIFI_BSS_TYPE_P2P;
+	default:
+		return NXPWIFI_BSS_TYPE_ANY;
+	}
+}
+
 /* find unused BSS number for new interface */
 static inline int
 nxpwifi_get_unused_bss_num(struct nxpwifi_adapter *adapter, u8 bss_type,

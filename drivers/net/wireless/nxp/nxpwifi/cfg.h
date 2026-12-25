@@ -139,7 +139,8 @@ static inline bool nxpwifi_radio_ctl_valid(enum nxpwifi_radio_ctl v)
 /* Rate index for OFDM 0 */
 #define NXPWIFI_RATE_INDEX_OFDM0   4
 
-#define NXPWIFI_MAX_STA_NUM		3
+/* the firmware has one STA BSS */
+#define NXPWIFI_MAX_STA_NUM		1
 #define NXPWIFI_MAX_UAP_NUM		3
 #define NXPWIFI_MAX_P2P_NUM		1
 

@@ -754,12 +754,59 @@ static int nxpwifi_deinit_priv_params(struct nxpwifi_private *priv)
 	return ret;
 }
 
+/* Number of firmware BSSes of @bss_type used by interfaces other than @priv */
+static int
+nxpwifi_bss_type_used(struct nxpwifi_private *priv, u8 bss_type)
+{
+	struct nxpwifi_adapter *adapter = priv->adapter;
+	struct nxpwifi_private *tmp;
+	int used = 0;
+	int i;
+
+	for (i = 0; i < adapter->priv_num; i++) {
+		tmp = adapter->priv[i];
+
+		if (tmp != priv && tmp->bss_type == bss_type &&
+		    tmp->bss_mode != NL80211_IFTYPE_UNSPECIFIED)
+			used++;
+	}
+
+	return used;
+}
+
+/*
+ * Firmware BSS type for an interface type change. The BSS type follows
+ * the interface type. The firmware has only one STA BSS, so an interface
+ * on a P2P BSS that becomes a station (or P2P client/GO) stays on the P2P
+ * BSS while another interface uses the STA BSS. When the STA BSS is free,
+ * a station goes back to it: the firmware does not associate on a P2P BSS
+ * with P2P mode disabled.
+ */
+static u8
+nxpwifi_target_bss_type(struct nxpwifi_private *priv,
+			enum nl80211_iftype type)
+{
+	if (priv->bss_type == NXPWIFI_BSS_TYPE_P2P &&
+	    (type == NL80211_IFTYPE_P2P_CLIENT ||
+	     type == NL80211_IFTYPE_P2P_GO))
+		return NXPWIFI_BSS_TYPE_P2P;
+
+	if (priv->bss_type == NXPWIFI_BSS_TYPE_P2P &&
+	    type == NL80211_IFTYPE_STATION &&
+	    nxpwifi_bss_type_used(priv, NXPWIFI_BSS_TYPE_STA) >=
+	    priv->adapter->iface_limit.sta_intf)
+		return NXPWIFI_BSS_TYPE_P2P;
+
+	return nxpwifi_iftype_to_bss_type(type);
+}
+
 static int
 nxpwifi_init_new_priv_params(struct nxpwifi_private *priv,
 			     struct net_device *dev,
 			     enum nl80211_iftype type)
 {
 	struct nxpwifi_adapter *adapter = priv->adapter;
+	u8 addr[ETH_ALEN];
 	int ret;
 
 	nxpwifi_init_priv(priv);
@@ -772,14 +819,10 @@ nxpwifi_init_new_priv_params(struct nxpwifi_private *priv,
 
 	switch (type) {
 	case NL80211_IFTYPE_STATION:
-		priv->bss_role = NXPWIFI_BSS_ROLE_STA;
-		break;
-	case NL80211_IFTYPE_AP:
-		priv->bss_role = NXPWIFI_BSS_ROLE_UAP;
-		break;
 	case NL80211_IFTYPE_P2P_CLIENT:
 		priv->bss_role = NXPWIFI_BSS_ROLE_STA;
 		break;
+	case NL80211_IFTYPE_AP:
 	case NL80211_IFTYPE_P2P_GO:
 		priv->bss_role = NXPWIFI_BSS_ROLE_UAP;
 		break;
@@ -790,8 +833,13 @@ nxpwifi_init_new_priv_params(struct nxpwifi_private *priv,
 		return -EOPNOTSUPP;
 	}
 
+	priv->bss_type = nxpwifi_target_bss_type(priv, type);
+
+	/* do not count this interface itself as using a bss_num */
+	priv->bss_mode = NL80211_IFTYPE_UNSPECIFIED;
 	ret = nxpwifi_get_unused_bss_num(adapter, priv->bss_type,
 					 &priv->bss_num);
+	priv->bss_mode = type;
 
 	if (ret) {
 		nxpwifi_dbg(adapter, ERROR,
@@ -803,74 +851,40 @@ nxpwifi_init_new_priv_params(struct nxpwifi_private *priv,
 	flush_workqueue(adapter->workqueue);
 	atomic_set(&adapter->iface_changing, 0);
 
-	nxpwifi_set_mac_address(priv, dev, false, NULL);
+	/* the interface keeps its MAC address on the new BSS */
+	ether_addr_copy(addr, dev->dev_addr);
 
-	return 0;
+	return nxpwifi_set_mac_address(priv, dev, true, addr);
 }
 
+/*
+ * A type change moves the interface to a firmware BSS of the new type.
+ * Allow it only if a BSS of that type is free (the interface's own BSS
+ * does not count).
+ */
 static bool
-is_vif_type_change_allowed(struct nxpwifi_adapter *adapter,
-			   enum nl80211_iftype old_iftype,
+is_vif_type_change_allowed(struct nxpwifi_private *priv,
 			   enum nl80211_iftype new_iftype)
 {
-	switch (old_iftype) {
-	case NL80211_IFTYPE_STATION:
-		switch (new_iftype) {
-		case NL80211_IFTYPE_P2P_CLIENT:
-		case NL80211_IFTYPE_P2P_GO:
-			return adapter->curr_iface_comb.p2p_intf !=
-			       adapter->iface_limit.p2p_intf;
-		case NL80211_IFTYPE_AP:
-			return adapter->curr_iface_comb.uap_intf !=
-			       adapter->iface_limit.uap_intf;
-		default:
-			return false;
-		}
+	struct nxpwifi_adapter *adapter = priv->adapter;
+	u8 bss_type = nxpwifi_target_bss_type(priv, new_iftype);
+	int limit;
 
-	case NL80211_IFTYPE_AP:
-		switch (new_iftype) {
-		case NL80211_IFTYPE_STATION:
-			return adapter->curr_iface_comb.sta_intf !=
-			       adapter->iface_limit.sta_intf;
-		case NL80211_IFTYPE_P2P_CLIENT:
-		case NL80211_IFTYPE_P2P_GO:
-			return adapter->curr_iface_comb.p2p_intf !=
-			       adapter->iface_limit.p2p_intf;
-		default:
-			return false;
-		}
-
-	case NL80211_IFTYPE_P2P_CLIENT:
-		switch (new_iftype) {
-		case NL80211_IFTYPE_STATION:
-			return true;
-		case NL80211_IFTYPE_P2P_GO:
-			return true;
-		case NL80211_IFTYPE_AP:
-			return adapter->curr_iface_comb.uap_intf !=
-			       adapter->iface_limit.uap_intf;
-		default:
-			return false;
-		}
-
-	case NL80211_IFTYPE_P2P_GO:
-		switch (new_iftype) {
-		case NL80211_IFTYPE_STATION:
-			return true;
-		case NL80211_IFTYPE_P2P_CLIENT:
-			return true;
-		case NL80211_IFTYPE_AP:
-			return adapter->curr_iface_comb.uap_intf !=
-			       adapter->iface_limit.uap_intf;
-		default:
-			return false;
-		}
-
-	default:
+	switch (bss_type) {
+	case NXPWIFI_BSS_TYPE_STA:
+		limit = adapter->iface_limit.sta_intf;
 		break;
+	case NXPWIFI_BSS_TYPE_UAP:
+		limit = adapter->iface_limit.uap_intf;
+		break;
+	case NXPWIFI_BSS_TYPE_P2P:
+		limit = adapter->iface_limit.p2p_intf;
+		break;
+	default:
+		return false;
 	}
 
-	return false;
+	return nxpwifi_bss_type_used(priv, bss_type) < limit;
 }
 
 static void
@@ -1078,11 +1092,11 @@ nxpwifi_cfg80211_change_virtual_intf(struct wiphy *wiphy,
 		return 0;
 	}
 
-	if (!is_vif_type_change_allowed(priv->adapter, curr_iftype, type)) {
+	if (!is_vif_type_change_allowed(priv, type)) {
 		nxpwifi_dbg(priv->adapter, ERROR,
-			    "%s: change from type %d to %d is not allowed\n",
-			    dev->name, curr_iftype, type);
-		return -EOPNOTSUPP;
+			    "%s: no free BSS for type %d\n",
+			    dev->name, type);
+		return -EBUSY;
 	}
 
 	switch (curr_iftype) {
@@ -1113,7 +1127,8 @@ nxpwifi_cfg80211_change_virtual_intf(struct wiphy *wiphy,
 		}
 
 	case NL80211_IFTYPE_P2P_CLIENT:
-		if (nxpwifi_cfg80211_deinit_p2p(priv))
+		if (priv->bss_type == NXPWIFI_BSS_TYPE_P2P &&
+		    nxpwifi_cfg80211_deinit_p2p(priv))
 			return -EFAULT;
 
 		switch (type) {
@@ -1131,7 +1146,8 @@ nxpwifi_cfg80211_change_virtual_intf(struct wiphy *wiphy,
 		}
 
 	case NL80211_IFTYPE_P2P_GO:
-		if (nxpwifi_cfg80211_deinit_p2p(priv))
+		if (priv->bss_type == NXPWIFI_BSS_TYPE_P2P &&
+		    nxpwifi_cfg80211_deinit_p2p(priv))
 			return -EFAULT;
 
 		switch (type) {
