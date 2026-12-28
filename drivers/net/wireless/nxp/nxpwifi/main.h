@@ -17,6 +17,7 @@
 #include <linux/skbuff.h>
 #include <linux/if_arp.h>
 #include <linux/etherdevice.h>
+#include <net/gro_cells.h>
 #include <net/sock.h>
 #include <linux/vmalloc.h>
 #include <linux/firmware.h>
@@ -471,6 +472,7 @@ struct nxpwifi_channel_band {
 
 struct nxpwifi_private {
 	struct nxpwifi_adapter *adapter;
+	struct gro_cells gro_cells;
 	u8 bss_type;
 	u8 bss_role;
 	u8 bss_priority;
@@ -816,6 +818,7 @@ struct nxpwifi_adapter {
 	struct work_struct rx_work;
 	struct wiphy_work host_mlme_work;
 	bool rx_work_enabled;
+	bool rx_gro;
 	bool rx_processing;
 	bool delay_main_work;
 	atomic_t rx_ba_teardown_pending;
@@ -995,6 +998,7 @@ int nxpwifi_dnld_fw(struct nxpwifi_adapter *adapter,
 		    struct nxpwifi_fw_image *fw);
 
 int nxpwifi_recv_packet(struct nxpwifi_private *priv, struct sk_buff *skb);
+void nxpwifi_rx_to_stack(struct nxpwifi_private *priv, struct sk_buff *skb);
 int nxpwifi_uap_recv_packet(struct nxpwifi_private *priv,
 			    struct sk_buff *skb);
 

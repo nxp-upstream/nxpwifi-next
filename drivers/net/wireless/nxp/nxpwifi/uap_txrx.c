@@ -331,7 +331,7 @@ int nxpwifi_uap_recv_packet(struct nxpwifi_private *priv,
 	skb->ip_summed = CHECKSUM_NONE;
 
 	/* Forward multicast/broadcast packet to upper layer*/
-	netif_rx(skb);
+	nxpwifi_rx_to_stack(priv, skb);
 	return 0;
 }
 

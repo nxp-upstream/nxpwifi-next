@@ -130,13 +130,28 @@ static void nxpwifi_process_rx(struct nxpwifi_adapter *adapter)
 {
 	struct sk_buff *skb;
 	struct nxpwifi_rxinfo *rx_info;
+	bool gro = adapter->rx_gro;
+	int batch = 0;
 
 	if (atomic_read(&adapter->iface_changing) ||
 	    atomic_read(&adapter->rx_ba_teardown_pending))
 		return;
 
+	/*
+	 * With GRO, keep BH disabled over a batch of frames so that the GRO
+	 * cells NAPI runs once per batch, not once per frame, and GRO can
+	 * merge the frames of a TCP stream.
+	 */
+	if (gro)
+		local_bh_disable();
+
 	/* Check for Rx data */
 	while ((skb = skb_dequeue(&adapter->rx_data_q))) {
+		if (gro && ++batch > NAPI_POLL_WEIGHT) {
+			local_bh_enable();
+			batch = 0;
+			local_bh_disable();
+		}
 		atomic_dec(&adapter->rx_pending);
 		if (adapter->delay_main_work &&
 		    (atomic_read(&adapter->rx_pending) < LOW_RX_PENDING)) {
@@ -152,6 +167,9 @@ static void nxpwifi_process_rx(struct nxpwifi_adapter *adapter)
 			nxpwifi_handle_rx_packet(adapter, skb);
 		}
 	}
+
+	if (gro)
+		local_bh_enable();
 }
 
 static void maybe_quirk_fw_disable_ds(struct nxpwifi_adapter *adapter)
@@ -1235,8 +1253,27 @@ nxpwifi_netdev_select_wmm_queue(struct net_device *dev, struct sk_buff *skb,
 	return nxpwifi_1d_to_wmm_queue[skb->priority];
 }
 
+static int nxpwifi_ndo_init(struct net_device *dev)
+{
+	struct nxpwifi_private *priv = nxpwifi_netdev_get_priv(dev);
+
+	if (!priv->adapter->rx_gro)
+		return 0;
+
+	return gro_cells_init(&priv->gro_cells, dev);
+}
+
+static void nxpwifi_ndo_uninit(struct net_device *dev)
+{
+	struct nxpwifi_private *priv = nxpwifi_netdev_get_priv(dev);
+
+	gro_cells_destroy(&priv->gro_cells);
+}
+
 /* Network device handlers */
 static const struct net_device_ops nxpwifi_netdev_ops = {
+	.ndo_init = nxpwifi_ndo_init,
+	.ndo_uninit = nxpwifi_ndo_uninit,
 	.ndo_open = nxpwifi_open,
 	.ndo_stop = nxpwifi_close,
 	.ndo_start_xmit = nxpwifi_hard_start_xmit,
@@ -1701,6 +1738,14 @@ nxpwifi_add_card(void *card, struct completion *fw_done,
 
 	adapter->iface_type = iface_type;
 	adapter->fw_done = fw_done;
+
+	/*
+	 * GRO only pays off on PCIe, where the host CPU limits RX. On SDIO the
+	 * bus is the limit and fewer TCP ACKs slow down a single stream, and
+	 * the SDIO deaggregation path allocates with GFP_KERNEL, so it must
+	 * not run with BH disabled.
+	 */
+	adapter->rx_gro = iface_type == NXPWIFI_PCIE;
 
 	adapter->hw_status = NXPWIFI_HW_STATUS_INITIALIZING;
 	clear_bit(NXPWIFI_SURPRISE_REMOVED, &adapter->work_flags);

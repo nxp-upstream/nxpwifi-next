@@ -2,6 +2,7 @@
 config NXPWIFI
 	tristate "NXP WiFi Driver" if COMPILE_TEST
 	depends on CFG80211
+	select GRO_CELLS
 	help
 	  This adds support for wireless adapters based on NXP
 	  802.11n/ac chipsets.

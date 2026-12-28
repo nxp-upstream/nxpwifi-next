@@ -923,6 +923,28 @@ int nxpwifi_recv_packet_to_monif(struct nxpwifi_private *priv,
 	return 0;
 }
 
+/*
+ * Hand a received frame to the network stack.
+ *
+ * RX frames are delivered from the RX or main work. netif_rx() puts each
+ * of them on the per-CPU backlog one at a time, bypassing GRO, so a TCP
+ * stream costs a full stack traversal per segment. When GRO is enabled,
+ * feed the frames to it through the gro_cells NAPI instead.
+ * gro_cells_receive() expects BH to be disabled; the RX reorder timer
+ * already runs in softirq context.
+ */
+void nxpwifi_rx_to_stack(struct nxpwifi_private *priv, struct sk_buff *skb)
+{
+	if (!priv->adapter->rx_gro) {
+		netif_rx(skb);
+		return;
+	}
+
+	local_bh_disable();
+	gro_cells_receive(&priv->gro_cells, skb);
+	local_bh_enable();
+}
+
 /* Process received packet and pass to net stack; reuse or build skb as needed. */
 int nxpwifi_recv_packet(struct nxpwifi_private *priv, struct sk_buff *skb)
 {
@@ -951,7 +973,7 @@ int nxpwifi_recv_packet(struct nxpwifi_private *priv, struct sk_buff *skb)
 	skb->protocol = eth_type_trans(skb, priv->netdev);
 	skb->ip_summed = CHECKSUM_NONE;
 
-	netif_rx(skb);
+	nxpwifi_rx_to_stack(priv, skb);
 	return 0;
 }
 
