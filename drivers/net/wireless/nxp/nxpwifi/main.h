@@ -1428,6 +1428,7 @@ int nxpwifi_get_chan_info(struct nxpwifi_private *priv,
 void nxpwifi_coex_ampdu_rxwinsize(struct nxpwifi_adapter *adapter);
 void nxpwifi_11n_delba(struct nxpwifi_private *priv, int tid);
 int nxpwifi_send_domain_info_cmd_fw(struct wiphy *wiphy, enum nl80211_band band);
+void nxpwifi_cfg80211_reg_restore(struct wiphy *wiphy);
 int nxpwifi_set_mac_address(struct nxpwifi_private *priv,
 			    struct net_device *dev,
 			    bool external, u8 *new_mac);
@@ -1442,5 +1443,7 @@ void nxpwifi_dev_debugfs_remove(struct nxpwifi_private *priv);
 #endif
 int nxpwifi_reinit_sw(struct nxpwifi_adapter *adapter);
 void nxpwifi_shutdown_sw(struct nxpwifi_adapter *adapter);
+void nxpwifi_power_down(struct nxpwifi_adapter *adapter);
+int nxpwifi_power_up(struct nxpwifi_adapter *adapter);
 bool nxpwifi_is_valid_region_code(enum nxpwifi_region_code code);
 #endif /* !_NXPWIFI_MAIN_H_ */

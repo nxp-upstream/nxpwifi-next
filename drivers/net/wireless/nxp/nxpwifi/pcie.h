@@ -163,6 +163,9 @@ struct pcie_card {
 	/* FN1 is the second MAC: it never downloads firmware */
 	bool			second_mac;
 
+	/* Adapter stopped for a suspend without wakeup */
+	bool			pm_down;
+
 	/* BAR2: control registers */
 	void __iomem		*pci_mmap1;
 

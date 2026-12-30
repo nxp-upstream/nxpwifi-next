@@ -1417,6 +1417,152 @@ static void nxpwifi_uninit_sw(struct nxpwifi_adapter *adapter)
 	nxpwifi_free_cmd_buffers(adapter);
 }
 
+/*
+ * Stop the adapter before a system suspend in which the device may lose
+ * power. Unlike nxpwifi_shutdown_sw() the wiphy and the network devices
+ * are kept, and the firmware is not told to shut down: if the device
+ * keeps power it is reused on resume. cfg80211 has already disconnected
+ * all interfaces at this point.
+ */
+void nxpwifi_power_down(struct nxpwifi_adapter *adapter)
+{
+	struct nxpwifi_private *priv;
+	int i;
+
+	/* Keep the firmware awake, the bus driver still accesses it */
+	priv = nxpwifi_get_priv(adapter, NXPWIFI_BSS_ROLE_ANY);
+	if (priv)
+		nxpwifi_disable_auto_ds(priv);
+
+	if (adapter->if_ops.disable_int)
+		adapter->if_ops.disable_int(adapter);
+
+	set_bit(NXPWIFI_SURPRISE_REMOVED, &adapter->work_flags);
+	flush_workqueue(adapter->workqueue);
+	if (adapter->rx_workqueue)
+		flush_workqueue(adapter->rx_workqueue);
+	adapter->int_status = 0;
+
+	for (i = 0; i < adapter->priv_num; i++) {
+		priv = adapter->priv[i];
+		if (priv->netdev) {
+			nxpwifi_stop_net_dev_queue(priv->netdev, adapter);
+			netif_carrier_off(priv->netdev);
+		}
+	}
+
+	nxpwifi_shutdown_drv(adapter);
+
+	/* nxpwifi_init_fw() allocates these again */
+	nxpwifi_free_cmd_buffer(adapter);
+	INIT_LIST_HEAD(&adapter->cmd_free_q);
+	dev_kfree_skb_any(adapter->sleep_cfm);
+	adapter->sleep_cfm = NULL;
+}
+EXPORT_SYMBOL_GPL(nxpwifi_power_down);
+
+/* Configure an interface that survived a firmware restart again */
+static int nxpwifi_restore_intf(struct nxpwifi_private *priv)
+{
+	int ret;
+
+	ether_addr_copy(priv->curr_addr, priv->netdev->dev_addr);
+	ret = nxpwifi_send_cmd(priv, HOST_CMD_802_11_MAC_ADDRESS,
+			       HOST_ACT_GEN_SET, 0, NULL, true);
+	if (ret)
+		return ret;
+
+	if (priv->bss_mode != NL80211_IFTYPE_MONITOR) {
+		ret = nxpwifi_set_bss_mode(priv);
+		if (ret)
+			return ret;
+	}
+
+	ret = nxpwifi_sta_init_cmd(priv, false, false);
+	if (ret)
+		return ret;
+
+	if (priv->mgmt_frame_mask)
+		nxpwifi_mgmt_frame_reg(priv, priv->mgmt_frame_mask);
+
+	return 0;
+}
+
+/*
+ * Counterpart of nxpwifi_power_down(): download the firmware unless it
+ * is still running, initialise it and configure the existing interfaces
+ * and the regulatory domain again. The firmware comes from the firmware
+ * cache, so this may run from a resume callback.
+ */
+int nxpwifi_power_up(struct nxpwifi_adapter *adapter)
+{
+	enum nl80211_iftype bss_mode[NXPWIFI_MAX_BSS_NUM];
+	struct nxpwifi_fw_image fw = {};
+	struct nxpwifi_private *priv;
+	int i, ret;
+
+	ret = request_firmware(&adapter->firmware, adapter->fw_name,
+			       adapter->dev);
+	if (ret)
+		return ret;
+	firmware_request_nowarn(&adapter->cal_data, cal_data_name,
+				adapter->dev);
+
+	clear_bit(NXPWIFI_SURPRISE_REMOVED, &adapter->work_flags);
+	clear_bit(NXPWIFI_IS_CMD_TIMEDOUT, &adapter->work_flags);
+	adapter->cmd_wait_q.status = 0;
+	adapter->scan_wait_q_woken = false;
+
+	fw.fw_buf = (u8 *)adapter->firmware->data;
+	fw.fw_len = adapter->firmware->size;
+	if (adapter->if_ops.dnld_fw)
+		ret = adapter->if_ops.dnld_fw(adapter, &fw);
+	else
+		ret = nxpwifi_dnld_fw(adapter, &fw);
+	if (ret)
+		goto out;
+
+	if (adapter->if_ops.enable_int) {
+		ret = adapter->if_ops.enable_int(adapter);
+		if (ret)
+			goto out;
+	}
+
+	/* nxpwifi_init_fw() resets the per-interface state */
+	for (i = 0; i < adapter->priv_num; i++)
+		bss_mode[i] = adapter->priv[i]->bss_mode;
+
+	ret = nxpwifi_init_fw(adapter);
+	if (ret)
+		goto out;
+
+	for (i = 0; i < adapter->priv_num; i++) {
+		priv = adapter->priv[i];
+		priv->bss_mode = bss_mode[i];
+		if (!priv->netdev)
+			continue;
+		ret = nxpwifi_restore_intf(priv);
+		if (ret)
+			goto out;
+	}
+
+	nxpwifi_cfg80211_reg_restore(adapter->wiphy);
+
+out:
+	if (ret) {
+		set_bit(NXPWIFI_SURPRISE_REMOVED, &adapter->work_flags);
+		if (adapter->if_ops.disable_int)
+			adapter->if_ops.disable_int(adapter);
+	}
+	release_firmware(adapter->cal_data);
+	adapter->cal_data = NULL;
+	release_firmware(adapter->firmware);
+	adapter->firmware = NULL;
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(nxpwifi_power_up);
+
 /* Shut down SW/FW and mark device down. */
 void nxpwifi_shutdown_sw(struct nxpwifi_adapter *adapter)
 {

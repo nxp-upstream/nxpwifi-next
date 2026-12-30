@@ -1608,11 +1608,68 @@ static void nxpwifi_pcie_shutdown(struct pci_dev *pdev)
 	nxpwifi_pcie_remove(pdev);
 }
 
+/* The other function of the chip, with a reference held */
+static struct pci_dev *nxpwifi_pcie_get_sibling(struct pcie_card *card)
+{
+	struct pci_dev *pdev = card->dev;
+
+	return pci_get_slot(pdev->bus,
+			    PCI_DEVFN(PCI_SLOT(pdev->devfn),
+				      card->second_mac ? 0 : 1));
+}
+
 /*
- * Put the firmware into host sleep before the system suspends. The PCI
- * core handles the rest: it saves config space, moves the function to a
- * low-power state and arms PME (WAKE#) when the device may wake the
- * system, which cfg80211 controls through set_wakeup().
+ * Both functions share one firmware image. Keep it in host sleep when
+ * either of them may wake the system.
+ */
+static bool nxpwifi_pcie_may_wakeup(struct pcie_card *card)
+{
+	struct pci_dev *sibling;
+	bool wake = device_may_wakeup(&card->dev->dev);
+
+	sibling = nxpwifi_pcie_get_sibling(card);
+	if (sibling) {
+		wake |= device_may_wakeup(&sibling->dev);
+		pci_dev_put(sibling);
+	}
+
+	return wake;
+}
+
+/*
+ * The firmware starts its ring pointers at zero when it is initialised
+ * again, so start over with fresh rings as well.
+ */
+static int nxpwifi_pcie_reset_rings(struct nxpwifi_adapter *adapter)
+{
+	struct pcie_card *card = adapter->card;
+	int ret;
+
+	timer_delete_sync(&card->tx_poll_timer);
+	card->vdll_pending = false;
+
+	nxpwifi_pcie_free_rxbd_ring(adapter);
+	nxpwifi_pcie_free_txbd_ring(adapter);
+	nxpwifi_pcie_free_evtbd_ring(adapter);
+
+	ret = nxpwifi_pcie_alloc_evtbd_ring(adapter);
+	if (!ret)
+		ret = nxpwifi_pcie_alloc_txbd_ring(adapter);
+	if (!ret)
+		ret = nxpwifi_pcie_alloc_rxbd_ring(adapter);
+
+	return ret;
+}
+
+/*
+ * When the device may wake the system, put the firmware into host sleep
+ * before the system suspends. The PCI core handles the rest: it saves
+ * config space, moves the function to a low-power state and arms PME
+ * (WAKE#), which cfg80211 controls through set_wakeup().
+ *
+ * Otherwise the platform is free to remove power from the slot. Stop the
+ * adapter and bring it up again on resume, downloading the firmware if it
+ * was lost.
  */
 static int nxpwifi_pcie_suspend(struct device *dev)
 {
@@ -1625,6 +1682,13 @@ static int nxpwifi_pcie_suspend(struct device *dev)
 	adapter = card->adapter;
 	if (!adapter) {
 		dev_warn(dev, "suspend: adapter not ready\n");
+		return 0;
+	}
+
+	if (!nxpwifi_pcie_may_wakeup(card)) {
+		nxpwifi_power_down(adapter);
+		nxpwifi_pcie_unregister_dev(adapter);
+		card->pm_down = true;
 		return 0;
 	}
 
@@ -1663,9 +1727,33 @@ static int nxpwifi_pcie_resume(struct device *dev)
 {
 	struct pcie_card *card = dev_get_drvdata(dev);
 	struct nxpwifi_adapter *adapter = card->adapter;
+	struct pci_dev *sibling;
+	int ret;
 
 	if (!adapter)
 		return 0;
+
+	if (card->pm_down) {
+		card->pm_down = false;
+
+		/* FN1 attaches to the firmware that FN0 downloads */
+		if (card->second_mac) {
+			sibling = nxpwifi_pcie_get_sibling(card);
+			if (sibling) {
+				device_pm_wait_for_dev(dev, &sibling->dev);
+				pci_dev_put(sibling);
+			}
+		}
+
+		ret = nxpwifi_pcie_reset_rings(adapter);
+		if (!ret) {
+			nxpwifi_pcie_register_dev(adapter);
+			ret = nxpwifi_power_up(adapter);
+		}
+		if (ret)
+			dev_err(dev, "resume: power up failed: %d\n", ret);
+		return ret;
+	}
 
 	if (!test_bit(NXPWIFI_IS_SUSPENDED, &adapter->work_flags))
 		return 0;

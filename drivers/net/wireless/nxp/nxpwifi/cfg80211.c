@@ -708,6 +708,21 @@ static void nxpwifi_reg_notifier(struct wiphy *wiphy,
 	nxpwifi_dnld_chan_attr(wiphy);
 }
 
+/* Configure the regulatory domain again after a firmware restart */
+void nxpwifi_cfg80211_reg_restore(struct wiphy *wiphy)
+{
+	struct nxpwifi_adapter *adapter = nxpwifi_cfg80211_get_adapter(wiphy);
+
+	if (adapter->country_code[0]) {
+		nxpwifi_send_domain_info_cmd_fw(wiphy, NL80211_BAND_2GHZ);
+		if (adapter->fw_bands & BAND_A)
+			nxpwifi_send_domain_info_cmd_fw(wiphy,
+							NL80211_BAND_5GHZ);
+	}
+
+	nxpwifi_dnld_chan_attr(wiphy);
+}
+
 /*
  * cfg80211 op: set wiphy parameters.
  * Updates RTS/fragmentation thresholds and retry limits based on 'changed'
